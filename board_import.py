@@ -1,0 +1,86 @@
+"""Hoshidori v1 parsing and conservative, single-connector change planning."""
+import json,re
+from pathlib import Path
+from dataclasses import dataclass
+
+CHAR=re.compile(r'chr-\d{5}')
+NODE=re.compile(r'[RB GYS]-\d{3}'.replace(' ',''))
+CARD=re.compile(r'card-\d{5}-\d-[a-z0-9]+-\d{4}-\d{2}')
+SOCKETS={'S-001','S-002','S-003','S-004'}
+
+def unique_object(items):
+    result={}
+    for k,v in items:
+        if k in result:raise ValueError('Duplicate JSON key: '+k)
+        result[k]=v
+    return result
+
+def load_profiles(path):
+    path=Path(path)
+    if path.stat().st_size>5*1024*1024:raise ValueError('JSON exceeds 5 MiB')
+    doc=json.loads(path.read_text(encoding='utf-8-sig'),object_pairs_hook=unique_object)
+    if not isinstance(doc,dict) or doc.get('format')!='holodori-node-profiles' or type(doc.get('version')) is not int or doc['version']!=1:
+        raise ValueError('Expected holodori-node-profiles version 1')
+    profiles=doc.get('profiles')
+    if not isinstance(profiles,list) or not profiles:raise ValueError('No profiles')
+    for profile in profiles:
+        if not isinstance(profile,dict) or not isinstance(profile.get('name'),str) or not isinstance(profile.get('characters'),dict):raise ValueError('Invalid profile')
+        for cid,b in profile['characters'].items():
+            if not CHAR.fullmatch(cid) or not isinstance(b,dict):raise ValueError('Invalid character: '+cid)
+            nodes=b.get('selectedNodeIds');cards=b.get('connectCards')
+            if not isinstance(nodes,list) or any(not isinstance(n,str) or not NODE.fullmatch(n) for n in nodes) or len(set(nodes))!=len(nodes):raise ValueError('Invalid nodes: '+cid)
+            if not isinstance(cards,dict) or any(s not in SOCKETS or not isinstance(c,str) or not c or len(c)>128 for s,c in cards.items()):raise ValueError('Invalid connector map: '+cid)
+    return profiles
+
+@dataclass(frozen=True)
+class Change:
+    character:str
+    socket:str
+    before:str
+    after:str
+    issue:str=''
+    @property
+    def ready(self):return not self.issue and self.before!=self.after
+
+def live_state(data):
+    uid=data.get('user',{}).get('publicUserId')
+    if not uid:raise ValueError('No live account ID')
+    owned={x['cardId'] for x in data['userCardList'] if x.get('cardId')}
+    boards={}
+    for b in data['userCharacterSkillTreeList']:
+        cid=b['characterId'];s=b['connectedSkillTreeNodeGroupIds'];c=b['connectedSkillTreeNodeCardIds']
+        if len(s)!=len(c) or len(set(s))!=len(s) or cid in boards:raise ValueError('Ambiguous live board data: '+cid)
+        boards[cid]=(set(b['releasedSkillTreeNodeGroupIds']),{n:v for n,v in zip(s,c) if v})
+    return uid,owned,boards
+
+def plan(profile,data):
+    uid,owned,boards=live_state(data)
+    desired=profile['characters'];changes=[];node_add=node_remove=0
+    used={}
+    for cid,(_,cards) in boards.items():
+        for s,c in cards.items():used.setdefault(c,[]).append((cid,s))
+    for cid,b in desired.items():
+        live=boards.get(cid);released,current=live if live is not None else (set(),{})
+        # S-001 is the root connector in the export and need not appear in selectedNodeIds.
+        target=set(b['selectedNodeIds'])-{'S-001'}
+        existing=released-{'S-001'}
+        node_add+=len(target-existing);node_remove+=len(existing-target)
+        for s,c in b['connectCards'].items():
+            before=current.get(s,'')
+            issue=''
+            if not CARD.fullmatch(c):issue='Unresolved card alias / nonstandard ID'
+            elif c not in owned:issue='Card not owned by live account'
+            elif live is None:issue='No live board for character'
+            elif s not in released and s not in current:issue='Socket not confirmed unlocked by live data'
+            elif before!=c and any(loc!=(cid,s) for loc in used.get(c,[])):issue='Card currently equipped elsewhere; no automatic move'
+            if before!=c or issue:changes.append(Change(cid,s,before,c,issue))
+        # An omitted socket is not authorization to remove its card.
+        for s,c in current.items():
+            if s not in b['connectCards']:changes.append(Change(cid,s,c,'','Removal disabled in first test'))
+    return changes,node_add,node_remove
+
+def confirm_single(profile,fresh,expected_uid,change):
+    if live_state(fresh)[0]!=expected_uid:raise ValueError('Live account changed; validate again')
+    changes,_,_=plan(profile,fresh)
+    if not change.ready or change not in changes:raise ValueError('Selected change no longer matches live state; validate again')
+    return change

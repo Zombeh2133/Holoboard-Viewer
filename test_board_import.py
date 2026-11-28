@@ -1,0 +1,36 @@
+import json,tempfile,unittest
+from pathlib import Path
+from board_import import load_profiles,plan,confirm_single
+CID='chr-00001'
+A='card-00012-5-uniq-0062-00'
+B='card-00006-5-uniq-0007-00'
+def fixture():
+    p={'name':'test','characters':{CID:{'selectedNodeIds':['G-001'],'connectCards':{'S-001':B}}}}
+    data={'user':{'publicUserId':'TEST'},'userCardList':[{'cardId':A},{'cardId':B}],'userCharacterSkillTreeList':[{'characterId':CID,'releasedSkillTreeNodeGroupIds':['G-001','S-001'],'connectedSkillTreeNodeGroupIds':['S-001'],'connectedSkillTreeNodeCardIds':[A]}]}
+    return p,data
+class Tests(unittest.TestCase):
+    def test_import(self):
+        p,_=fixture()
+        with tempfile.TemporaryDirectory() as tmp:
+            f=Path(tmp)/'profile.json';f.write_text(json.dumps({'format':'holodori-node-profiles','version':1,'profiles':[p]}))
+            self.assertEqual(load_profiles(f),[p])
+            f.write_text('{"format":"holodori-node-profiles","version":1,"version":2}')
+            with self.assertRaises(ValueError):load_profiles(f)
+    def test_diff_and_revalidation(self):
+        p,d=fixture();changes,a,r=plan(p,d);self.assertEqual((a,r),(0,0));self.assertTrue(changes[0].ready)
+        self.assertEqual(confirm_single(p,d,'TEST',changes[0]),changes[0])
+        with self.assertRaises(ValueError):confirm_single(p,d,'OTHER',changes[0])
+        d['userCharacterSkillTreeList'][0]['connectedSkillTreeNodeCardIds']=[B]
+        self.assertEqual(plan(p,d)[0],[])
+        with self.assertRaises(ValueError):confirm_single(p,d,'TEST',changes[0])
+    def test_alias_and_unowned(self):
+        p,d=fixture();p['characters'][CID]['connectCards']['S-001']='card-upcoming-summer-koyori'
+        self.assertFalse(plan(p,d)[0][0].ready)
+        p,d=fixture();d['userCardList'].pop();self.assertFalse(plan(p,d)[0][0].ready)
+    def test_omission_not_removal(self):
+        p,d=fixture();p['characters'][CID]['connectCards']={}
+        self.assertFalse(plan(p,d)[0][0].ready)
+    def test_card_elsewhere(self):
+        p,d=fixture();d['userCharacterSkillTreeList'].append({'characterId':'chr-00002','releasedSkillTreeNodeGroupIds':[],'connectedSkillTreeNodeGroupIds':['S-001'],'connectedSkillTreeNodeCardIds':[B]})
+        self.assertFalse(plan(p,d)[0][0].ready)
+if __name__=='__main__':unittest.main()

@@ -1,0 +1,12 @@
+.venv/
+vendor/
+art_cache/
+master_cache/
+session_cache/
+__pycache__/
+*.py[cod]
+*.hdbest
+*.json
+.env*
+DC*
+*.log
