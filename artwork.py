@@ -9,7 +9,7 @@ from PIL import Image
 CACHE=Path(__file__).resolve().parent/'art_cache'
 MAX_BYTES=25*1024*1024
 WORKERS=4
-BOARD_RE=re.compile(r'holomem[-_]?board|holo[-_]?board|skill[-_]?tree|skilltree|board[-_](?:node|connector|frame|icon|effect|bg)|(?:node|connector)[-_]board',re.I)
+BOARD_RE=re.compile(r'holomem[-_]?board|holo[-_]?board|skill[-_]?tree|skilltree|board[-_](?:node|connector|frame|icon|effect|bg|background)|(?:node|connector)[-_]board|(?:bg|background|icon|node|connector)[-_](?:skilltree|skill[-_]?tree|holomem[-_]?board)',re.I)
 def digest(s):return hashlib.sha256(s.encode()).hexdigest()
 def card_token(card_id,asset_id=None):
     token=str(asset_id or card_id.removeprefix('card-'))
@@ -137,6 +137,21 @@ class Artwork:
         if not paths:return None if force_check else cached
         atomic_json(self._card_pointer(token),{'key':fingerprint(g,e),'name':e.name})
         return paths[0]
+    def sprite_overrides(self):
+        data=read_json(CACHE/'sprite_overrides.json',{})
+        return data if isinstance(data,dict) else {}
+    def set_sprite(self,key,path):
+        overrides=self.sprite_overrides()
+        if path is None:overrides.pop(key,None)
+        else:
+            rel=Path(path).resolve().relative_to(CACHE.resolve())
+            overrides[key]=rel.as_posix()
+        atomic_json(CACHE/'sprite_overrides.json',overrides)
+    def override_path(self,key,overrides):
+        value=overrides.get(key)
+        if not isinstance(value,str):return None
+        path=(CACHE/value).resolve()
+        return path if path.is_relative_to(CACHE.resolve()) and path.is_file() else None
     def gallery(self):
         rows=read_json(CACHE/'board_index.json',{})
         out=[]

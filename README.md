@@ -1,4 +1,4 @@
-# Holoboard Viewer v0.4
+# Holoboard Viewer v0.5
 
 A read-only Windows desktop prototype. **No .hdbest import or export.** It uses the public HolodoriDB profile export library's client and parser directly in memory; the exporter CLI is not run.
 
@@ -39,3 +39,11 @@ Run offline model tests with `py -3 -m unittest -v test_board_data`.
 - The status bar shows CACHED, region, account name and the local timestamp of the last successful pull. Use Refresh live account whenever you change boards in-game. A live read replaces the saved snapshot atomically; failed reads do not replace it.
 - Saved sessions are stored as ordinary local JSON in `session_cache/last_snapshot.json` (not encrypted; do not share it). This folder is Git-ignored. Login credentials, auth tokens and temporary board previews are not saved. Only the latest account snapshot is retained, regardless of region.
 - Clear saved session deletes the local snapshot without deleting artwork or master tables. Offline startup requires the locally cached master tables. Missing/corrupted cache is handled by prompting for a manual refresh, not an automatic login.
+
+## v0.5 — board navigation and game-style rendering
+- Left or middle mouse drag anywhere on the board (including nodes); short left click inspects a node. Wheel zooms around the pointer; Fit recenters. Game style can be toggled off.
+- Character-colored name banner, pale pattern, grade-sized nodes and effect-specific fallback symbols are recreated from the visual reference, not original game textures.
+- The app searches cached board assets for unique effect-icon and member-background matches. Exact names are not verified against a live game catalog. In Board art gallery, select an extracted image and assign it to the current member background or selected node type. Overrides persist in the ignored art_cache directory. Reset removes the override. Use Download / update all art if the gallery has no relevant images.
+- Missing/ambiguous assets keep the fallback rendering. No new dependencies or account writes.
+
+- Locked node artwork is displayed with reduced opacity. Copy asset names in the gallery produces a list of extracted asset names for diagnosing the exact icon/background mapping.

@@ -3,14 +3,15 @@ from tkinter import ttk,messagebox
 from queue import Queue,Empty
 import threading
 from concurrent.futures import ThreadPoolExecutor
-from PIL import Image,ImageTk
+from PIL import Image,ImageTk,ImageOps
+from board_style import sprite_key,find_node,find_background,glyph
 from artwork import Artwork
 from board_data import COLORS,Snapshot,load_master,read_live,demo,save_session,load_session,clear_session
 BG='#101522'; PANEL='#202a3a'; FG='#e9eef8'; ACC='#85cdf7'
 class Viewer:
     def __init__(self,root):
-        self.root=root;root.title('Holoboard Viewer v0.4 — read only');root.geometry('1320x820');root.minsize(1000,620);root.configure(bg=BG)
-        self.s=None;self.cid=None;self.selected=None;self.zoom=25;self.q=Queue();self.ids=[];self.art=Artwork();self.art_pool=ThreadPoolExecutor(max_workers=1);self.art_paths={};self.art_pending=set();self.images=[];self.preview={};self.is_demo=False;self.resize_job=None;self.syncing=False;self.sync_stop=threading.Event();self.photo_cache={};self.offline_snapshot=False;self.reading=False
+        self.root=root;root.title('Holoboard Viewer v0.5 — read only');root.geometry('1320x820');root.minsize(1000,620);root.configure(bg=BG)
+        self.s=None;self.cid=None;self.selected=None;self.zoom=25;self.q=Queue();self.ids=[];self.art=Artwork();self.art_pool=ThreadPoolExecutor(max_workers=1);self.art_paths={};self.art_pending=set();self.images=[];self.preview={};self.is_demo=False;self.resize_job=None;self.syncing=False;self.sync_stop=threading.Event();self.photo_cache={};self.offline_snapshot=False;self.reading=False;self.pan_x=0;self.pan_y=0;self.drag=None;self.sprite_rows=[];self.sprite_overrides={};self.sprite_lookup={};self.background_photo=None;self.reload_sprites()
         st=ttk.Style();st.theme_use('clam');st.configure('.',background=PANEL,foreground=FG,fieldbackground=BG,font=('Segoe UI',10));st.configure('TButton',padding=6);st.configure('Treeview',background=BG,fieldbackground=BG,foreground=FG,rowheight=26);st.map('Treeview',background=[('selected','#345476')])
         top=tk.Frame(root,bg=BG,padx=15,pady=12);top.pack(fill='x');tk.Label(top,text='HOLOBOARD / VIEWER',font=('Segoe UI',20,'bold'),bg=BG,fg=FG).pack(side='left')
         self.region=tk.StringVar(value='us');ttk.Combobox(top,textvariable=self.region,values=['us','as','jp'],state='readonly',width=5).pack(side='right')
@@ -31,11 +32,15 @@ class Viewer:
         self.members=tk.Listbox(left,bg=BG,fg=FG,selectbackground='#345476',font=('Segoe UI',10),exportselection=False,highlightthickness=0);self.members.pack(fill='both',expand=True);self.members.bind('<<ListboxSelect>>',self.choose)
         bar=tk.Frame(mid,bg=PANEL);bar.pack(fill='x');self.title=tk.StringVar(value='No account loaded');tk.Label(bar,textvariable=self.title,bg=PANEL,fg=FG,font=('Segoe UI',14,'bold')).pack(side='left')
         for name,cmd in [('Fit',self.fit),('−',lambda:self.adjust(-3)),('+',lambda:self.adjust(3))]:ttk.Button(bar,text=name,width=4,command=cmd).pack(side='right',padx=2)
-        opts=tk.Frame(mid,bg=PANEL);opts.pack(fill='x',pady=5);self.locked=tk.BooleanVar(value=True);self.flip=tk.BooleanVar(value=False);self.ranges=tk.BooleanVar(value=True);self.show_art=tk.BooleanVar(value=True)
-        for name,var in [('Locked nodes',self.locked),('Connector range',self.ranges),('Flip Y',self.flip),('Card art',self.show_art)]:ttk.Checkbutton(opts,text=name,variable=var,command=self.draw).pack(side='left',padx=4)
+        opts=tk.Frame(mid,bg=PANEL);opts.pack(fill='x',pady=5);self.locked=tk.BooleanVar(value=True);self.flip=tk.BooleanVar(value=False);self.ranges=tk.BooleanVar(value=True);self.show_art=tk.BooleanVar(value=True);self.game_style=tk.BooleanVar(value=True)
+        for name,var in [('Locked nodes',self.locked),('Connector range',self.ranges),('Flip Y',self.flip),('Card art',self.show_art),('Game style',self.game_style)]:ttk.Checkbutton(opts,text=name,variable=var,command=self.draw).pack(side='left',padx=4)
         wrap=tk.Frame(mid,bg=BG);wrap.pack(fill='both',expand=True);wrap.columnconfigure(0,weight=1);wrap.rowconfigure(0,weight=1);self.c=tk.Canvas(wrap,bg=BG,highlightthickness=0);self.c.grid(row=0,column=0,sticky='nsew')
-        sy=ttk.Scrollbar(wrap,orient='vertical',command=self.c.yview);sy.grid(row=0,column=1,sticky='ns');sx=ttk.Scrollbar(wrap,orient='horizontal',command=self.c.xview);sx.grid(row=1,column=0,sticky='ew');self.c.configure(xscrollcommand=sx.set,yscrollcommand=sy.set)
-        self.c.bind('<ButtonPress-2>',lambda e:self.c.scan_mark(e.x,e.y));self.c.bind('<B2-Motion>',lambda e:self.c.scan_dragto(e.x,e.y,gain=1));self.c.bind('<MouseWheel>',lambda e:self.adjust(3 if e.delta>0 else -3));self.c.bind('<Configure>',self.on_resize)
+        for button in (1,2):
+            self.c.bind(f'<ButtonPress-{button}>',self.pan_start)
+            self.c.bind(f'<B{button}-Motion>',self.pan_move)
+            self.c.bind(f'<ButtonRelease-{button}>',self.pan_end)
+        self.c.bind('<MouseWheel>',self.zoom_at);self.c.bind('<Configure>',self.on_resize)
+        self.c.configure(cursor='hand2')
         legend=tk.Frame(mid,bg=PANEL);legend.pack(fill='x',pady=6)
         for k,n in [('R','Leader'),('B','Card'),('G','All member'),('Y','Content'),('S','Connector')]:tk.Label(legend,text='● '+n,bg=PANEL,fg=COLORS[k]).pack(side='left',padx=5)
         tk.Label(right,text='BOARD DETAILS',fg=ACC,bg=PANEL,font=('Segoe UI',11,'bold')).pack(anchor='w');self.stats=tk.StringVar();tk.Label(right,textvariable=self.stats,bg=PANEL,fg=FG,wraplength=280,justify='left').pack(fill='x',pady=8)
@@ -98,7 +103,7 @@ class Viewer:
                     continue
                 if k=='cache_done':
                     self.syncing=False;self.sync_button.configure(state='normal');self.cancel_button.configure(state='disabled')
-                    self.cache_status.set(v);self.photo_cache.clear()
+                    self.cache_status.set(v);self.photo_cache.clear();self.reload_sprites()
                     if self.cid:self.draw();self.update_art_panel()
                     continue
                 if k=='art':
@@ -161,9 +166,29 @@ class Viewer:
             except Exception as exc:msg='Artwork sync failed: '+type(exc).__name__+' · retry with Download / update all art'
             self.q.put(('cache_done',msg))
         threading.Thread(target=worker,daemon=True).start()
+    def reload_sprites(self):
+        self.sprite_rows=self.art.gallery();self.sprite_overrides=self.art.sprite_overrides();self.sprite_lookup={}
+    def sprite_path(self,key,auto):
+        if key not in self.sprite_lookup:
+            self.sprite_lookup[key]=self.art.override_path(key,self.sprite_overrides) or auto()
+        return self.sprite_lookup[key]
+    def local_photo(self,path,size,*,cover=False,muted=False):
+        if not path:return None
+        key=(str(path),size,cover,muted)
+        if key in self.photo_cache:return self.photo_cache[key]
+        try:
+            with Image.open(path) as im:
+                im=im.convert('RGBA')
+                if cover:im=ImageOps.fit(im,size,method=Image.Resampling.LANCZOS)
+                else:im.thumbnail(size,Image.Resampling.LANCZOS)
+                if muted:im.putalpha(im.getchannel('A').point(lambda a:int(a*.48)))
+                photo=ImageTk.PhotoImage(im.copy())
+            if len(self.photo_cache)>=512:self.photo_cache.clear()
+            self.photo_cache[key]=photo;return photo
+        except Exception:return None
     def gallery(self):
         dialog=tk.Toplevel(self.root);dialog.title('Cached board artwork');dialog.geometry('850x580');dialog.configure(bg=PANEL)
-        rows=self.art.gallery();filtered=[];term=tk.StringVar()
+        self.reload_sprites();rows=self.sprite_rows;filtered=[];term=tk.StringVar()
         ttk.Entry(dialog,textvariable=term).pack(fill='x',padx=12,pady=8)
         body=tk.Frame(dialog,bg=PANEL);body.pack(fill='both',expand=True,padx=12,pady=8)
         lb=tk.Listbox(body,bg=BG,fg=FG,width=46,exportselection=False);lb.pack(side='left',fill='both')
@@ -181,7 +206,25 @@ class Viewer:
                 panel.configure(image=panel.image,text=name,compound='top')
             except Exception:panel.configure(image='',text='Unable to display image')
         term.trace_add('write',populate);lb.bind('<<ListboxSelect>>',select);populate()
-        tk.Label(dialog,text='Discovered catalog assets; exact in-game node sprite mapping is not verified.',bg=PANEL,fg=FG).pack(pady=5)
+        buttons=tk.Frame(dialog,bg=PANEL);buttons.pack(fill='x',padx=12,pady=5)
+        def assign(kind,clear=False):
+            if not self.cid:return
+            if kind=='background':key='background:'+self.cid
+            else:
+                if not self.selected:messagebox.showinfo('Select node','Select a board node first.',parent=dialog);return
+                m=self.s.master;node=m.node(self.cid,self.selected);effect=m.node_effects.get(node.get('skillTreeEffectId'),{})
+                key=sprite_key(self.selected,node,effect)
+            if not clear and not lb.curselection():return
+            self.art.set_sprite(key,None if clear else filtered[lb.curselection()[0]][1])
+            self.reload_sprites();self.draw()
+        ttk.Button(buttons,text='Use as member background',command=lambda:assign('background')).pack(side='left',padx=3)
+        ttk.Button(buttons,text='Use for selected node type',command=lambda:assign('node')).pack(side='left',padx=3)
+        ttk.Button(buttons,text='Reset background',command=lambda:assign('background',True)).pack(side='left',padx=3)
+        ttk.Button(buttons,text='Reset node art',command=lambda:assign('node',True)).pack(side='left',padx=3)
+        def copy_inventory():
+            dialog.clipboard_clear();dialog.clipboard_append('\n'.join(name for name,path in rows));dialog.update_idletasks()
+        ttk.Button(dialog,text='Copy asset names',command=copy_inventory).pack(pady=3)
+        tk.Label(dialog,text='Only cached game sprites are selectable. Automatic matches are tentative; manual choices are saved locally.',bg=PANEL,fg=FG,wraplength=790).pack(pady=5)
     def request_art(self,card):
         if self.is_demo or not self.show_art.get() or card in self.art_pending:return
         asset=self.s.master.cards.get(card,{}).get('assetId')
@@ -271,48 +314,94 @@ class Viewer:
             else:lines += ['Active level unavailable; master effect levels:']+[f'Level {l}: {d}' for l,d in levels]
             lines+=['','Coverage is based on master offsets; exact orientation and stacking require in-game comparison.']
         self.info('\n'.join(lines+['']+w));self.update_art_panel();self.draw()
-    def adjust(self,d):self.zoom=max(10,min(65,self.zoom+d));self.draw()
+    def pan_start(self,event):
+        self.drag=(event.x,event.y,self.pan_x,self.pan_y,False,event.num)
+        self.c.configure(cursor='fleur')
+    def pan_move(self,event):
+        if self.drag is None:return
+        x,y,px,py,moved,button=self.drag
+        dx,dy=event.x-x,event.y-y
+        if not moved and dx*dx+dy*dy<16:return
+        self.drag=(x,y,px,py,True,button)
+        nx,ny=px+dx,py+dy
+        self.c.move('board',nx-self.pan_x,ny-self.pan_y)
+        self.pan_x,self.pan_y=nx,ny
+    def pan_end(self,event):
+        drag=self.drag;self.drag=None;self.c.configure(cursor='hand2')
+        if drag is None or drag[4] or drag[5]!=1:return
+        for item in reversed(self.c.find_overlapping(event.x-2,event.y-2,event.x+2,event.y+2)):
+            for tag in self.c.gettags(item):
+                if tag.startswith('node:'):
+                    self.inspect(tag[5:]);return
+    def zoom_at(self,event):
+        old=self.zoom;new=max(10,min(80,old+(3 if event.delta>0 else -3)))
+        if new==old:return
+        cx,cy=self.c.winfo_width()/2,self.c.winfo_height()/2
+        scale=new/old;self.pan_x=event.x-cx-(event.x-cx-self.pan_x)*scale;self.pan_y=event.y-cy-(event.y-cy-self.pan_y)*scale
+        self.zoom=new;self.draw()
+    def adjust(self,d):self.zoom=max(10,min(80,self.zoom+d));self.draw()
     def fit(self):
         if not self.cid:return
+        self.pan_x=self.pan_y=0
         p=self.s.master.board_positions(self.cid)
         if p:
             xs,ys=zip(*p.values());self.root.update_idletasks();self.zoom=max(10,min(36,int(min((self.c.winfo_width()-65)/(max(xs)-min(xs)+1),(self.c.winfo_height()-65)/(max(ys)-min(ys)+1)))))
-        self.draw();self.c.xview_moveto(0);self.c.yview_moveto(0)
+        self.draw()
     def draw(self):
         c=self.c;c.delete('all');self.images=[];self.resize_job=None
         if not self.cid:return
         m=self.s.master;pos=m.board_positions(self.cid);released,pairs,_=self.current_board()
         if not pos:c.create_text(20,25,text='Board coordinates unavailable. Use the connector list.',anchor='nw',fill=FG);return
-        z=self.zoom;xs,ys=zip(*pos.values());a,b,d,e=min(xs),max(xs),min(ys),max(ys);margin=36
-        width=max(c.winfo_width(),2*margin+(b-a)*z);height=max(c.winfo_height(),2*margin+(e-d)*z)
-        offx=(width-(b-a)*z)/2;offy=(height-(e-d)*z)/2
+        z=self.zoom;xs,ys=zip(*pos.values());a,b,d,e=min(xs),max(xs),min(ys),max(ys)
+        width=max(1,c.winfo_width());height=max(1,c.winfo_height());cx=width/2+self.pan_x;cy=height/2+self.pan_y
         def xy(p):
-            x,y=p;return offx+(x-a)*z,offy+((y-d) if self.flip.get() else (e-y))*z
-        c.configure(scrollregion=(0,0,width,height))
+            x,y=p;return cx+(x-(a+b)/2)*z,cy+((y-(d+e)/2) if self.flip.get() else ((d+e)/2-y))*z
+        style=self.game_style.get();c.configure(bg='#dce5f1' if style else BG)
+        if style:
+            char=m.characters.get(self.cid,{})
+            path=self.sprite_path('background:'+self.cid,lambda:find_background(self.sprite_rows,char.get('assetId')))
+            bg=self.local_photo(path,(width,height),cover=True)
+            if bg:self.images.append(bg);c.create_image(width/2,height/2,image=bg)
+            else:
+                # Screenshot-inspired fallback, not an extracted game background.
+                color=str(char.get('color1','ed8fb3')).lstrip('#')
+                if len(color)!=6 or any(ch not in '0123456789abcdefABCDEF' for ch in color):color='ed8fb3'
+                mixed='#'+''.join(f'{int(int(color[i:i+2],16)*.65+255*.35):02x}' for i in (0,2,4))
+                c.create_polygon(0,height*.27,width*.22,height*.28,width*.55,height*.26,width,height*.28,width,height*.73,width*.65,height*.72,width*.25,height*.74,0,height*.73,fill=mixed,outline='')
+                c.create_text(width/2,height*.50,text=m.name(self.cid),fill='#f8eef3',font=('Segoe UI',max(18,min(58,int(width/max(9,len(m.name(self.cid)))*1.1))),'bold'))
+                for x in range(12,width,28):
+                    for y in range(12,height,28):
+                        c.create_line(x-2,y,x+2,y,fill='#becddd');c.create_line(x,y-2,x,y+2,fill='#becddd')
         visible=set(pos) if self.locked.get() else released|set(pairs)
-        # Coordinate-neighbor lines are illustrative, not verified unlock edges.
-        for n,k in m.paths(self.cid):
-            if n not in visible or k not in visible:continue
-            both=n in released and k in released
-            c.create_line(*xy(pos[n]),*xy(pos[k]),fill=COLORS.get(n[:1],'#65768f') if both and n[:1]==k[:1] else '#53657c' if both else '#263247',width=max(2,z*.15))
+        if not style:
+            for n,k in m.paths(self.cid):
+                if n not in visible or k not in visible:continue
+                both=n in released and k in released
+                c.create_line(*xy(pos[n]),*xy(pos[k]),fill=COLORS.get(n[:1],'#65768f') if both and n[:1]==k[:1] else '#53657c' if both else '#263247',width=max(2,z*.15),tags=('board',))
         covered=set()
         if self.selected in pairs and self.ranges.get():
             card=pairs[self.selected];covered=m.coverage(self.cid,self.selected,card,self.s.owned.get(card,{}))
         for n,p in pos.items():
             if n not in visible:continue
-            unlocked=n in released;equipped=bool(pairs.get(n));x,y=xy(p);r=z*.39;color=COLORS.get(n[:1],'#9aacc5');tag='node:'+n
-            if n in covered:c.create_oval(x-r-3,y-r-3,x+r+3,y+r+3,fill='#55407c',outline='#e4caff',width=2,tags=(tag,))
-            outline='#fff4c4' if equipped else '#f7faff' if n==self.selected else color if unlocked else '#47536a'
-            fill='#8b61ca' if equipped else color if unlocked else '#263247'
+            unlocked=n in released;equipped=bool(pairs.get(n));x,y=xy(p);node=m.node(self.cid,n);effect=m.node_effects.get(node.get('skillTreeEffectId'),{});grade=int(node.get('grade',1));r=z*(.44 if grade>=3 or n.startswith('S-') else .34 if grade==2 else .28);color=COLORS.get(n[:1],'#9aacc5');tag='node:'+n;tags=('board',tag)
+            if n in covered:c.create_oval(x-r-3,y-r-3,x+r+3,y+r+3,fill='#ac81ed',outline='#fff4c4',width=2,tags=tags)
+            outline='#fff4c4' if equipped else '#f7faff' if n==self.selected else color if unlocked else '#9aafc4' if style else '#47536a'
+            fill='#8b61ca' if equipped else color if unlocked else '#b6c6d9' if style else '#263247'
             make=c.create_rectangle if n.startswith('S') else c.create_oval
-            make(x-r,y-r,x+r,y+r,fill=fill,outline=outline,width=2 if equipped or n==self.selected else 1,tags=(tag,))
+            make(x-r,y-r,x+r,y+r,fill=fill,outline=outline,width=2 if equipped or n==self.selected else 1,tags=tags)
             photo=None
             if equipped:
-                self.request_art(pairs[n]);photo=self.photo(pairs[n],(max(12,int(z*.76)),max(12,int(z*.76))))
+                self.request_art(pairs[n]);photo=self.photo(pairs[n],(max(12,int(r*1.9)),max(12,int(r*1.9))))
+            elif style:
+                key=sprite_key(n,node,effect);path=self.sprite_path(key,lambda:find_node(self.sprite_rows,n,node,effect))
+                photo=self.local_photo(path,(max(8,int(r*1.8)),max(8,int(r*1.8))),muted=not unlocked)
             if photo:
-                self.images.append(photo);c.create_image(x,y,image=photo,tags=(tag,))
-            elif equipped or z>=28:c.create_text(x,y,text='◆' if equipped else n.split('-')[-1],fill=BG if unlocked and not equipped else FG,font=('Segoe UI',max(7,int(z*.28)),'bold'),tags=(tag,))
-            c.tag_bind(tag,'<Button-1>',lambda event,n=n:self.inspect(n))
-        c.create_text(width/2,14,text='Coordinate paths · purple rings show selected connector range',fill='#8295b0',font=('Segoe UI',9))
+                self.images.append(photo);c.create_image(x,y,image=photo,tags=tags)
+            elif style or equipped or z>=28:
+                label='◆' if equipped else glyph(effect,n) if style else n.split('-')[-1]
+                c.create_text(x,y,text=label,fill='#ffffff' if style or equipped else BG if unlocked else FG,font=('Segoe UI',max(6,int(r*.9)),'bold'),tags=tags)
+            if style and grade>=2 and not n.startswith('S-'):
+                c.create_text(x,y+r*.70,text='•'*grade,fill='#fff5d5',font=('Segoe UI',max(4,int(r*.55))),tags=tags)
+        c.create_text(width/2,14,text='Drag to move · wheel to zoom · click a node to inspect',fill='#475d79' if style else '#8295b0',font=('Segoe UI',9))
 if __name__=='__main__':
     root=tk.Tk();app=Viewer(root);root.protocol('WM_DELETE_WINDOW',lambda:(app.sync_stop.set(),app.art_pool.shutdown(wait=False,cancel_futures=True),root.destroy()));root.mainloop()

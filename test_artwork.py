@@ -34,4 +34,21 @@ class ArtTests(unittest.TestCase):
             result=a.sync([('one','x'),('two','y')],progress=lambda *v:progress.append(v),on_card=lambda *v:seen.append(v))
         self.assertEqual((result['done'],result['ready'],result['unavailable']),(2,1,1))
         self.assertEqual(seen[0][0],'one')
+class StyleTests(unittest.TestCase):
+    def test_exact_effect(self):
+        from board_style import find_node,sprite_key
+        e={'effectType':'SkillTreeEffectType_SKILL_TREE_EFFECT_TYPE_PERFORMANCE_UP','iconAssetIdSuffix':'-solo'}
+        rows=[('img_skill_tree_icon_performance_up_solo',Path('a.png')),('img_skill_tree_icon_performance_up_all',Path('b.png'))]
+        self.assertEqual(find_node(rows,'R-001',{},e),Path('a.png'))
+        self.assertEqual(sprite_key('R-001',{'grade':2},e),'node:R:2:performance_up_solo')
+        self.assertIsNone(find_node(rows+[('other_node_performance_up_solo',Path('c.png'))],'R-001',{},e))
+    def test_background(self):
+        from board_style import find_background
+        self.assertEqual(find_background([('img_skill_tree_bg_00001',Path('a.png')),('img_skill_tree_icon_00001',Path('b.png'))],'00001'),Path('a.png'))
+        self.assertIsNone(find_background([], '00001'))
+    def test_override(self):
+        with tempfile.TemporaryDirectory() as tmp,patch.object(artwork,'CACHE',Path(tmp)):
+            a=artwork.Artwork();p=Path(tmp)/'sprite.png';p.write_bytes(b'example')
+            a.set_sprite('socket',p);self.assertEqual(a.override_path('socket',a.sprite_overrides()),p)
+            a.set_sprite('socket',None);self.assertIsNone(a.override_path('socket',a.sprite_overrides()))
 if __name__=='__main__':unittest.main()
