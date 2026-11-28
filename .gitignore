@@ -10,3 +10,4 @@ __pycache__/
 .env*
 DC*
 *.log
+!board_metadata.json
