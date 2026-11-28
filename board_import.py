@@ -12,6 +12,7 @@ CARD_ALIASES={
     'card-upcoming-summer-koyori':'card-00037-5-uniq-0086-00',
     'card-upcoming-summer-polka':'card-00034-5-uniq-0090-00',
     'card-upcoming-summer-kobo':'card-03009-5-uniq-0088-00',
+    'card-upcoming-summer-baelz':'card-04012-5-uniq-0087-00',
 }
 
 def unique_object(items):
