@@ -1,4 +1,4 @@
-# Holoboard Viewer v0.6
+# Holoboard Viewer v0.7
 
 A read-only Windows desktop prototype. **No .hdbest import or export.** It uses the public HolodoriDB profile export library's client and parser directly in memory; the exporter CLI is not run.
 
@@ -55,3 +55,6 @@ Run offline model tests with `py -3 -m unittest -v test_board_data`.
 - Asset name evidence: [Holobuilder UI inventory](https://github.com/JSarvise/holobuilder/blob/824f76a471adb047dbb54e988514cb0d163299c7/tools/refresh/ui_assets.json), [Holobuilder UI extraction](https://github.com/JSarvise/holobuilder/blob/824f76a471adb047dbb54e988514cb0d163299c7/tools/refresh/ui_assets.py), [Holodori Planner effect naming](https://github.com/totallynottuco/holodori-planner/blob/main/source/hololive/vendor/shared/account-data.ts). No third-party extracted images are committed; extraction runs on your PC.
 
 - Skill-grant nodes use their actual active-skill icon; level-up frames can contain that icon. The path sparkle is drawn between adjacent coordinates when available; the adjacency remains illustrative rather than a verified unlock graph.
+
+## v0.7 — correct node layering and exact art cache
+The dedicated exact-asset pass downloads named effect glyph/shadow and square card-thumbnail bundles into `art_cache/exact_sprites` before the ordinary bulk download. It accepts a matching Unity image, a single unique image or a square card thumbnail, not an arbitrary largest atlas. It records missing/failed assets separately. Unlocked nodes now have branch-colored gradient centers, and locked nodes have muted centers. Connector cards use rounded square thumbnails rather than squeezed portraits. Suspicious identical parameter icons are suppressed and replaced with distinct fallback glyphs. The gallery can save a node-icon contact sheet and mapping to `art_cache/diagnostics` for comparison. Refresh artwork once after updating. Existing saved sessions are unchanged. The full character-name background is still not verified; the game grid and a subdued name/banner remain as fallback.

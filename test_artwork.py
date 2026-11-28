@@ -87,4 +87,26 @@ class OfficialSpriteTests(unittest.TestCase):
             self.assertEqual(find_game(cache,[]),aa)
         self.assertTrue(sprite_wanted('ui_710_ico_node_blue_lv2'))
         self.assertFalse(sprite_wanted('img_card_full_xyz'))
+class RenderTests(unittest.TestCase):
+    def test_faces_and_square(self):
+        from board_style import node_face,card_square
+        red=node_face('R',True,48);green=node_face('G',True,48);locked=node_face('R',False,48)
+        self.assertNotEqual(red.getpixel((24,24)),green.getpixel((24,24)))
+        self.assertNotEqual(red.getpixel((24,24)),locked.getpixel((24,24)))
+        self.assertEqual(red.getpixel((0,0))[3],0)
+        self.assertEqual(card_square(Image.new('RGBA',(70,50),'white'),48).size,(48,48))
+    def test_dedicated_icon_preference_and_duplicate_detection(self):
+        from board_style import find_exact,duplicate_effects
+        with tempfile.TemporaryDirectory() as tmp:
+            root=Path(tmp);a=root/'a.png';b=root/'b.png';c=root/'c.png'
+            Image.new('RGBA',(12,12),'red').save(a);Image.new('RGBA',(12,12),'red').save(b);Image.new('RGBA',(12,12),'green').save(c)
+            n='img_skill_icon_tree_allparameterup';p='img_skill_icon_tree_performanceup'
+            rows=[('Steam UI / '+n,c),('Exact CDN / '+n,a),('Exact CDN / '+p,b)]
+            self.assertEqual(find_exact(rows,n),a)
+            self.assertEqual(duplicate_effects(rows),{n,p})
+    def test_normal_effect_never_uses_unrelated_active_icon(self):
+        from board_style import effect_art
+        e={'effectType':'SkillTreeEffectType_SKILL_TREE_EFFECT_TYPE_PERFORMANCE_UP','liveActiveSkillId':'live_active_skill-skill_tree-life_recovery'}
+        rows=[('Steam UI / img_skill_icon_active_liferecovery',Path('wrong.png'))]
+        self.assertIsNone(effect_art(rows,e)[0])
 if __name__=='__main__':unittest.main()

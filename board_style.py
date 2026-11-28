@@ -1,6 +1,8 @@
 """Resolve locally extracted art conservatively; use readable fallback icons."""
 import re
 from pathlib import Path
+from PIL import Image,ImageDraw,ImageOps
+import hashlib
 from game_sprites import COLORS
 
 def normalize(s):
@@ -27,7 +29,7 @@ def effect_art(rows,effect):
         return inner,None,active
     if name=='img_skill_icon_tree_livedeckleaderactiveskilllevelup' and inner:
         return (frame,inner,name) if frame else (inner,None,active)
-    return (frame or inner,None,name if frame else active)
+    return (frame,None,name) if frame else (None,None,name)
 
 def object_name(name):
     # The cache names are "bundle / 000_sprite_name" or "Steam UI / sprite_name".
@@ -43,7 +45,54 @@ def find_exact(rows,name):
         if obj==target or (obj=='image' and str(title).split(' / ',1)[0].casefold()==target):
             found.append((not str(title).startswith('Steam UI / '),str(path),path))
     # Prefer the original cropped local sprite if available.
+    dedicated=[(str(path),path) for title,path in rows if str(title).startswith('Exact CDN / ') and object_name(title)==target]
+    if dedicated:return min(dedicated)[1]
     return min(found)[2] if found else None
+
+BRANCH_GRADIENT={
+    'R':('#ff983d','#ff386e'),'B':('#3dcbff','#3866ff'),
+    'G':('#7ef9b7','#00cd7b'),'Y':('#ff9e2d','#ffc941')
+}
+def node_face(branch,unlocked,size):
+    """Colored center underneath the symbol; unlocked nodes are not transparent."""
+    size=max(1,int(size))
+    colors=BRANCH_GRADIENT.get(branch,('#b9bed0','#62628e'))
+    if not unlocked:colors=('#d6dbe8','#a6b0c6')
+    from PIL import ImageColor
+    lo,hi=map(ImageColor.getrgb,colors)
+    image=Image.new('RGBA',(size,size))
+    pixels=image.load()
+    for y in range(size):
+        for x in range(size):
+            f=(x+y)/max(1,2*(size-1))
+            pixels[x,y]=tuple(round(a+(b-a)*f) for a,b in zip(lo,hi))+(255,)
+    mask=Image.new('L',(size,size));ImageDraw.Draw(mask).ellipse((0,0,size-1,size-1),fill=255)
+    image.putalpha(mask)
+    return image
+
+def card_square(image,size):
+    """Round the corners of the square in-game thumbnail, never distort it."""
+    size=max(1,int(size))
+    result=ImageOps.fit(image.convert('RGBA'),(size,size),method=Image.Resampling.LANCZOS)
+    mask=Image.new('L',(size,size));ImageDraw.Draw(mask).rounded_rectangle((0,0,size-1,size-1),radius=max(1,round(size*.19)),fill=255)
+    from PIL import ImageChops
+    result.putalpha(ImageChops.multiply(result.getchannel('A'),mask))
+    return result
+
+def duplicate_effects(rows):
+    """Detect suspicious identical parameter glyphs, not legitimately shared reward icons."""
+    names=['img_skill_icon_tree_'+x for x in ('allparameterup','performanceup','techniqueup','senseup')]
+    hashes={}
+    for name in names:
+        path=find_exact(rows,name)
+        if path:
+            try:
+                with Image.open(path) as im:
+                    im=im.convert('RGBA');im.thumbnail((64,64))
+                    key=hashlib.sha256(im.tobytes()).hexdigest()
+                hashes.setdefault(key,[]).append(name)
+            except Exception:continue
+    return {name for group in hashes.values() if len(group)>1 for name in group}
 
 def shell_asset(node_id,grade,unlocked):
     if node_id.startswith('S-'):return 'ui_710_ico_socket' if unlocked else 'ui_710_ico_socket_lock'

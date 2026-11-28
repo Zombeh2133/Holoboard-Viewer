@@ -20,13 +20,15 @@ SHARED={'ui_999_pattern_wave_2_wh','ui_999_thm_base_wh_9s',
         'ui_999_thm_action_line','ui_999_inwht_b35_a55_9s','ui_999_inwht_b35_a35_9s',
         'ui_999_shadow_b8_a35_r92_9s','ui_999_outline_w6_r56_9s',
         'ui_999_shadow_b8_a35_r56_9s','ui_999_shadow_b8_a15_r56_9s',
-        'ui_999_ico_arrow_change_outline'}
+        'ui_999_ico_arrow_change_outline','ui_999_ico_arrow_change_base',
+        'ui_999_base_r96_9s','ui_999_base_r80_9s','ui_999_outline_w6_r80_9s','ui_999_outline_w6_r104_9s'}
 SAFE=re.compile(r'^[a-zA-Z0-9_-]+$')
 def sprite_wanted(name):
     name=name.casefold()
     if not SAFE.fullmatch(name):return False
     return (name in REQUIRED or name in SHARED or name=='connect_vector'
             or name.startswith(('ui_710_','ui_700_','img_skill_icon_tree_','img_skill_icon_active_'))
+            or (name.startswith(('img_chr_','ui_999_','ui_710_','ui_700_')) and any(x in name for x in ('bg','background','pattern','wave','logo','nameplate')))
             or ('board' in name or 'skilltree' in name or 'skill_tree' in name or 'skill-tree' in name)
             and ('bg' in name or 'background' in name or 'pattern' in name))
 
@@ -111,8 +113,8 @@ def extract_local(cache,*,stop=None,progress=lambda *args:None,on_sprite=lambda 
     UnityPy.config.FALLBACK_UNITY_VERSION='6000.3.15f1'
     root=cache/'game_sprites';root.mkdir(parents=True,exist_ok=True)
     manifest_path=root/'scanned.json';manifest=_read(manifest_path,{})
-    if not isinstance(manifest,dict) or manifest.get('version')!=2 or manifest.get('folder')!=str(aa.resolve()):
-        manifest={'version':2,'folder':str(aa.resolve()),'files':{}}
+    if not isinstance(manifest,dict) or manifest.get('version')!=3 or manifest.get('folder')!=str(aa.resolve()):
+        manifest={'version':3,'folder':str(aa.resolve()),'files':{}}
     scanned=manifest.get('files',{})
     if not isinstance(scanned,dict):scanned={}
     bundles=sorted(aa.glob('*.bundle'))

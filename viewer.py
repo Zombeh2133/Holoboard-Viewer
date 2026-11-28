@@ -4,14 +4,14 @@ from queue import Queue,Empty
 import threading
 from concurrent.futures import ThreadPoolExecutor
 from PIL import Image,ImageTk,ImageOps
-from board_style import sprite_key,find_node,find_background,glyph,find_exact,shell_asset,effect_asset,effect_art
+from board_style import sprite_key,find_node,find_background,glyph,find_exact,shell_asset,effect_asset,effect_art,node_face,card_square,duplicate_effects
 from artwork import Artwork,CACHE as ART_CACHE
 from game_sprites import extract_local,set_game_folder,find_game
 from board_data import COLORS,Snapshot,load_master,read_live,demo,save_session,load_session,clear_session
 BG='#101522'; PANEL='#202a3a'; FG='#e9eef8'; ACC='#85cdf7'
 class Viewer:
     def __init__(self,root):
-        self.root=root;root.title('Holoboard Viewer v0.6 — read only');root.geometry('1320x820');root.minsize(1000,620);root.configure(bg=BG)
+        self.root=root;root.title('Holoboard Viewer v0.7 — read only');root.geometry('1320x820');root.minsize(1000,620);root.configure(bg=BG)
         self.s=None;self.cid=None;self.selected=None;self.zoom=25;self.q=Queue();self.ids=[];self.art=Artwork();self.art_pool=ThreadPoolExecutor(max_workers=1);self.art_paths={};self.art_pending=set();self.images=[];self.preview={};self.is_demo=False;self.resize_job=None;self.syncing=False;self.sync_stop=threading.Event();self.photo_cache={};self.offline_snapshot=False;self.reading=False;self.pan_x=0;self.pan_y=0;self.drag=None;self.sprite_rows=[];self.sprite_overrides={};self.sprite_lookup={};self.background_photo=None;self.reload_sprites()
         st=ttk.Style();st.theme_use('clam');st.configure('.',background=PANEL,foreground=FG,fieldbackground=BG,font=('Segoe UI',10));st.configure('TButton',padding=6);st.configure('Treeview',background=BG,fieldbackground=BG,foreground=FG,rowheight=26);st.map('Treeview',background=[('selected','#345476')])
         top=tk.Frame(root,bg=BG,padx=15,pady=12);top.pack(fill='x');tk.Label(top,text='HOLOBOARD / VIEWER',font=('Segoe UI',20,'bold'),bg=BG,fg=FG).pack(side='left')
@@ -187,19 +187,44 @@ class Viewer:
                 except Exception:local={'count':0,'missing':[],'found':False}
                 if self.sync_stop.is_set():self.q.put(('cache_done','Cancelled; completed artwork retained'));return
                 cards=sorted(((cid,row.get('assetId')) for cid,row in m.cards.items()),key=lambda x:(x[0] not in equipped,x[0]))
+                exact=self.art.sync_exact_board(m.node_effects.values(),cards,stop=self.sync_stop,progress=lambda *v:self.q.put(('cache_progress',v)),refresh=refresh)
+                self.q.put(('sprites_ready',None))
+                if self.sync_stop.is_set():self.q.put(('cache_done','Cancelled; completed artwork retained'));return
                 result=self.art.sync(cards,progress=lambda *v:self.q.put(('cache_progress',v)),
-                                     on_card=lambda c,p:self.q.put(('cache_card',(c,p))),stop=self.sync_stop,refresh=refresh)
+                                     on_card=lambda c,p:self.q.put(('cache_card',(c,p))),stop=self.sync_stop,refresh=False)
                 label='Cancelled; cached files retained' if result['cancelled'] else 'Artwork sync complete'
-                msg=f"{label} · {result['ready']} ready · {result['unavailable']} unavailable · {result['board_assets']} board · {result['card_variants']} extra card assets · {local['count']} local UI sprites"
+                msg=f"{label} · {result['ready']} ready · {result['unavailable']} unavailable · {result['board_assets']} board · {result['card_variants']} extra card assets · {local['count']} local UI sprites · {exact['ready']} exact assets"
             except Exception as exc:msg='Artwork sync failed: '+type(exc).__name__+' · retry with Download / update all art'
             self.q.put(('cache_done',msg))
         threading.Thread(target=worker,daemon=True).start()
     def reload_sprites(self):
-        self.sprite_rows=self.art.gallery();self.sprite_overrides=self.art.sprite_overrides();self.sprite_lookup={}
+        self.sprite_rows=self.art.gallery();self.sprite_overrides=self.art.sprite_overrides();self.sprite_lookup={};self.bad_effects=duplicate_effects(self.sprite_rows)
     def sprite_path(self,key,auto):
         if key not in self.sprite_lookup:
             self.sprite_lookup[key]=self.art.override_path(key,self.sprite_overrides) or auto()
         return self.sprite_lookup[key]
+    def cached_face(self,branch,unlocked,size):
+        key=('face',branch,unlocked,size)
+        if key not in self.photo_cache:
+            if len(self.photo_cache)>=512:self.photo_cache.clear()
+            self.photo_cache[key]=ImageTk.PhotoImage(node_face(branch,unlocked,size))
+        return self.photo_cache[key]
+    def socket_photo(self,card,size):
+        if not self.show_art.get():return None
+        asset=self.s.master.cards.get(card,{}).get('assetId') or card.removeprefix('card-')
+        path=self.art.exact_path('img_card_thumb_'+asset)
+        # Fall back only to a square image, never squeeze a landscape card.
+        path=path or self.art_paths.get(card)
+        if not path:return None
+        key=('socket',str(path),size)
+        if key in self.photo_cache:return self.photo_cache[key]
+        try:
+            with Image.open(path) as im:
+                if not .80<=im.width/max(1,im.height)<=1.25:return None
+                photo=ImageTk.PhotoImage(card_square(im,size))
+            if len(self.photo_cache)>=512:self.photo_cache.clear()
+            self.photo_cache[key]=photo;return photo
+        except Exception:return None
     def named_sprite(self,name,size,*,muted=False):
         if not name:return None
         path=self.sprite_path('exact:'+name,lambda:find_exact(self.sprite_rows,name))
@@ -272,6 +297,31 @@ class Viewer:
         def copy_inventory():
             dialog.clipboard_clear();dialog.clipboard_append('\n'.join(name for name,path in rows));dialog.update_idletasks()
         ttk.Button(dialog,text='Copy asset names',command=copy_inventory).pack(pady=3)
+        def report():
+            from pathlib import Path
+            import json
+            from PIL import ImageDraw
+            m=self.s.master if self.s else None
+            names=sorted({effect_asset(e) for e in m.node_effects.values() if effect_asset(e)} if m else set())
+            names+=sorted({n for n in self.bad_effects if n not in names})
+            folder=ART_CACHE/'diagnostics';folder.mkdir(parents=True,exist_ok=True)
+            sheet=Image.new('RGB',(800,max(110,((len(names)+3)//4)*110)), '#263247');draw=ImageDraw.Draw(sheet)
+            lines=[]
+            for i,name in enumerate(names):
+                x=(i%4)*200;y=(i//4)*110;path=find_exact(self.sprite_rows,name)
+                if path:
+                    try:
+                        with Image.open(path) as im:
+                            im=im.convert('RGBA');im.thumbnail((68,68));sheet.paste(im,(x+65,y+3),im)
+                    except Exception:pass
+                label=name.removeprefix('img_skill_icon_tree_')
+                draw.text((x+4,y+73),label[:30],fill='white')
+                draw.text((x+4,y+89),'DUPLICATE' if name in self.bad_effects else 'Found' if path else 'Missing',fill='#ffcb80' if name in self.bad_effects or not path else '#93e1a9')
+                lines.append({'name':name,'path':str(path.relative_to(ART_CACHE)) if path and path.is_relative_to(ART_CACHE) else None,'duplicate':name in self.bad_effects})
+            sheet.save(folder/'node-icons.png')
+            (folder/'node-icons.json').write_text(json.dumps(lines,indent=2),encoding='utf-8')
+            messagebox.showinfo('Asset report',f'Saved node-icons.png and node-icons.json to {folder}',parent=dialog)
+        ttk.Button(dialog,text='Save node icon contact sheet',command=report).pack(pady=3)
         tk.Label(dialog,text='Only cached game sprites are selectable. Automatic matches are tentative; manual choices are saved locally.',bg=PANEL,fg=FG,wraplength=790).pack(pady=5)
     def request_art(self,card):
         if self.is_demo or not self.show_art.get() or card in self.art_pending:return
@@ -416,7 +466,9 @@ class Viewer:
                 if len(color)!=6 or any(ch not in '0123456789abcdefABCDEF' for ch in color):color='ed8fb3'
                 mixed='#'+''.join(f'{int(int(color[i:i+2],16)*.65+255*.35):02x}' for i in (0,2,4))
                 c.create_polygon(0,height*.27,width*.22,height*.28,width*.55,height*.26,width,height*.28,width,height*.73,width*.65,height*.72,width*.25,height*.74,0,height*.73,fill=mixed,outline='')
-                c.create_text(width/2,height*.50,text=m.name(self.cid),fill='#f8eef3',font=('Segoe UI',max(18,min(58,int(width/max(9,len(m.name(self.cid)))*1.1))),'bold'))
+                # A subtle watermark rather than an opaque label across the nodes.
+                tint='#'+''.join(f'{int(int(mixed[i:i+2],16)*.76+255*.24):02x}' for i in (1,3,5))
+                c.create_text(width/2,height*.50,text=m.name(self.cid),fill=tint,font=('Segoe UI',max(18,min(74,int(width/max(9,len(m.name(self.cid)))*1.15))),'bold'))
             grid=self.grid_photo(width,height)
             if grid:self.images.append(grid);c.create_image(width/2,height/2,image=grid)
             elif not bg:
@@ -450,10 +502,13 @@ class Viewer:
             else:
                 make=c.create_rectangle if socket else c.create_oval
                 make(x-r,y-r,x+r,y+r,fill=fill,outline=outline,width=2 if equipped or n==self.selected else 1,tags=tags)
+            if style and not socket:
+                face=self.cached_face(n[:1],unlocked,max(6,int(size*.79)))
+                self.images.append(face);c.create_image(x,y,image=face,tags=tags)
             if shell and n==self.selected:c.create_oval(x-r-2,y-r-2,x+r+2,y+r+2,outline='#fff4c4',width=2,tags=tags)
             photo=None;inner_photo=None
             if equipped:
-                self.request_art(pairs[n]);photo=self.photo(pairs[n],(max(12,int(size*.82)),max(12,int(size*.82))))
+                self.request_art(pairs[n]);photo=self.socket_photo(pairs[n],max(12,int(size*.86))) if style else self.photo(pairs[n],(max(12,int(size*.82)),max(12,int(size*.82))))
             elif style and not socket:
                 key=sprite_key(n,node,effect)
                 choice_key='effect-art:'+key+':'+str(effect.get('liveActiveSkillId',''))
@@ -463,12 +518,13 @@ class Viewer:
                 override=self.art.override_path(key,self.sprite_overrides)
                 if override:main=override;inner=None
                 path=main or self.sprite_path(key,lambda:find_node(self.sprite_rows,n,node,effect))
+                if art_name in self.bad_effects and not override:path=None;inner=None;art_name=None
                 glyphsize=max(7,int(size*.66));shadow_size=max(8,int(size*.76))
                 shadow=self.named_sprite(art_name+'_shadow' if art_name else None,(shadow_size,shadow_size),muted=not unlocked)
                 if shadow:self.images.append(shadow);c.create_image(x,y,image=shadow,tags=tags)
-                photo=self.local_photo(path,(glyphsize,glyphsize),muted=not unlocked)
+                photo=self.local_photo(path,(glyphsize,glyphsize))
                 inner_size=max(5,int(glyphsize*.659))
-                inner_photo=self.local_photo(inner,(inner_size,inner_size),muted=not unlocked)
+                inner_photo=self.local_photo(inner,(inner_size,inner_size))
             elif style and socket:
                 # The official socket and lock are complete sprites.
                 if not shell:photo=self.named_sprite('ui_999_ico_plus' if unlocked else 'ui_999_ico_lock',(max(8,int(size*.6)),max(8,int(size*.6))))

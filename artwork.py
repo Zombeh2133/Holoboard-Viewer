@@ -6,6 +6,7 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 from urllib.parse import urlparse
 from PIL import Image
 from game_sprites import sprite_wanted,cached_rows
+from board_style import effect_asset,active_skill_asset
 
 CACHE=Path(__file__).resolve().parent/'art_cache'
 MAX_BYTES=25*1024*1024
@@ -16,7 +17,7 @@ def card_token(card_id,asset_id=None):
     token=str(asset_id or card_id.removeprefix('card-'))
     return token if re.fullmatch(r'[A-Za-z0-9_-]+',token) else None
 def candidates(token):
-    return [f'img_card_{prefix}{token}' for prefix in ('thumb_','thumbnail_','icon_','','full_')]
+    return [f'img_card_{prefix}{token}' for prefix in ('thumb_','thumbnail_','icon_','vert_','','full_')]
 def resolve(entries,token):
     exact={e.name.casefold():(group,e) for group,e in entries}
     for name in candidates(token):
@@ -153,13 +154,75 @@ class Artwork:
         if not isinstance(value,str):return None
         path=(CACHE/value).resolve()
         return path if path.is_relative_to(CACHE.resolve()) and path.is_file() else None
+    def exact_path(self,name):
+        if not isinstance(name,str) or not re.fullmatch(r'[a-z0-9_-]+',name):return None
+        path=CACHE/'exact_sprites'/(name+'.png')
+        return path if path.is_file() else None
+    def exact_bundle(self,name,entries):
+        """Decode the dedicated named bundle; don't select an unrelated atlas sprite."""
+        if not name or not re.fullmatch(r'[a-z0-9_-]+',name):return None
+        matched=[(g,e) for g,e in entries if Path(e.name).stem.casefold()==name]
+        if not matched:return self.exact_path(name)
+        group,entry=next(((g,e) for g,e in matched if g=='bundle'),matched[0])
+        key=fingerprint(group,entry);root=CACHE/'exact_sprites';root.mkdir(parents=True,exist_ok=True)
+        index=read_json(root/'revisions.json',{})
+        path=root/(name+'.png')
+        if path.is_file() and index.get(name)==key:return path
+        if urlparse(entry.url).scheme!='https' or int(entry.size or 0)>MAX_BYTES:return None
+        from curl_cffi import requests
+        response=requests.get(entry.url,timeout=35);response.raise_for_status()
+        raw=response.content
+        if len(raw)>MAX_BYTES:return None
+        images=self._extract(group,entry,raw,True)
+        exact=[im for obj,im in images if Path(obj).stem.casefold()==name]
+        if exact:im=max(exact,key=lambda im:im.width*im.height)
+        elif len(images)==1:im=images[0][1]
+        elif images and name.startswith('img_card_thumb_'):
+            square=[im for _,im in images if .80<=im.width/max(1,im.height)<=1.25]
+            if not square:return None
+            im=max(square,key=lambda im:im.width*im.height)
+        else:
+            # Several Unity objects can be Sprite and Texture2D views of the same image.
+            # Only accept a single distinct rendered image when no object matches the name.
+            unique={}
+            for _,im in images:
+                rgba=im.convert('RGBA')
+                unique[(rgba.size,hashlib.sha256(rgba.tobytes()).hexdigest())]=im
+            if len(unique)!=1:return None
+            im=next(iter(unique.values()))
+        im=im.convert('RGBA');im.thumbnail((1024,1024),Image.Resampling.LANCZOS)
+        temp=path.with_suffix('.tmp');im.save(temp,format='PNG');temp.replace(path)
+        # This method is called serially by the dedicated sync.
+        index[name]=key;atomic_json(root/'revisions.json',index)
+        return path
+    def sync_exact_board(self,effects,cards,*,stop=None,progress=lambda *a:None,refresh=False):
+        entries=self.catalog_entries(refresh=refresh)
+        names=set()
+        for ef in effects:
+            for name in (effect_asset(ef),active_skill_asset(ef)):
+                if name:
+                    names.add(name);names.add(name+'_shadow')
+        names.update('img_card_thumb_'+token for cid,asset in cards if (token:=card_token(cid,asset)))
+        available={Path(e.name).stem.casefold() for _,e in entries}
+        jobs=sorted(names&available,key=lambda n:(not n.startswith('img_skill_icon_tree_'),n))
+        missing=sorted(names-available);ok=0;failed=[]
+        for i,name in enumerate(jobs,1):
+            if stop and stop.is_set():break
+            progress(i,len(jobs),ok,len(failed),'Exact asset: '+name)
+            try:path=self.exact_bundle(name,entries)
+            except Exception:path=None
+            if path:ok+=1
+            else:failed.append(name)
+        atomic_json(CACHE/'exact_sprites'/'report.json',{'ready':ok,'missing_catalog':missing,'failed':failed,'cancelled':bool(stop and stop.is_set())})
+        return {'ready':ok,'missing':len(missing),'failed':len(failed)}
     def gallery(self):
         rows=read_json(CACHE/'board_index.json',{})
         out=[]
         for name,key in sorted(rows.items()):
             if not isinstance(key,str) or not re.fullmatch(r'[a-f0-9]{64}',key):continue
             for path in self._cached_entry(key):out.append((name+' / '+path.stem,path))
-        return cached_rows(CACHE)+out
+        exact=[('Exact CDN / '+p.stem,p) for p in sorted((CACHE/'exact_sprites').glob('*.png'))]
+        return exact+cached_rows(CACHE)+out
     def sync(self,cards,progress=lambda *args:None,on_card=lambda *args:None,stop=None,refresh=True):
         """Cache all master cards and matching board image bundles, with bounded parallelism."""
         entries=self.catalog_entries(refresh=refresh)
