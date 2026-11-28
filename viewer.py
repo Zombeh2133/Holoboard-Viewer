@@ -1,16 +1,17 @@
 import tkinter as tk
-from tkinter import ttk,messagebox
+from tkinter import ttk,messagebox,filedialog
 from queue import Queue,Empty
 import threading
 from concurrent.futures import ThreadPoolExecutor
 from PIL import Image,ImageTk,ImageOps
-from board_style import sprite_key,find_node,find_background,glyph
-from artwork import Artwork
+from board_style import sprite_key,find_node,find_background,glyph,find_exact,shell_asset,effect_asset,effect_art
+from artwork import Artwork,CACHE as ART_CACHE
+from game_sprites import extract_local,set_game_folder,find_game
 from board_data import COLORS,Snapshot,load_master,read_live,demo,save_session,load_session,clear_session
 BG='#101522'; PANEL='#202a3a'; FG='#e9eef8'; ACC='#85cdf7'
 class Viewer:
     def __init__(self,root):
-        self.root=root;root.title('Holoboard Viewer v0.5 — read only');root.geometry('1320x820');root.minsize(1000,620);root.configure(bg=BG)
+        self.root=root;root.title('Holoboard Viewer v0.6 — read only');root.geometry('1320x820');root.minsize(1000,620);root.configure(bg=BG)
         self.s=None;self.cid=None;self.selected=None;self.zoom=25;self.q=Queue();self.ids=[];self.art=Artwork();self.art_pool=ThreadPoolExecutor(max_workers=1);self.art_paths={};self.art_pending=set();self.images=[];self.preview={};self.is_demo=False;self.resize_job=None;self.syncing=False;self.sync_stop=threading.Event();self.photo_cache={};self.offline_snapshot=False;self.reading=False;self.pan_x=0;self.pan_y=0;self.drag=None;self.sprite_rows=[];self.sprite_overrides={};self.sprite_lookup={};self.background_photo=None;self.reload_sprites()
         st=ttk.Style();st.theme_use('clam');st.configure('.',background=PANEL,foreground=FG,fieldbackground=BG,font=('Segoe UI',10));st.configure('TButton',padding=6);st.configure('Treeview',background=BG,fieldbackground=BG,foreground=FG,rowheight=26);st.map('Treeview',background=[('selected','#345476')])
         top=tk.Frame(root,bg=BG,padx=15,pady=12);top.pack(fill='x');tk.Label(top,text='HOLOBOARD / VIEWER',font=('Segoe UI',20,'bold'),bg=BG,fg=FG).pack(side='left')
@@ -26,6 +27,7 @@ class Viewer:
         self.sync_button=ttk.Button(cachebar,text='Download / update all art',command=lambda:self.start_sync(refresh=True));self.sync_button.pack(side='left',padx=4)
         self.cancel_button=ttk.Button(cachebar,text='Cancel',command=self.sync_stop.set,state='disabled');self.cancel_button.pack(side='left')
         ttk.Button(cachebar,text='Board art gallery',command=self.gallery).pack(side='left',padx=4)
+        ttk.Button(cachebar,text='Extract game UI',command=self.extract_game_ui).pack(side='left',padx=4)
         body=tk.PanedWindow(root,bg=BG,sashwidth=5);body.pack(fill='both',expand=True,padx=10,pady=10)
         left=tk.Frame(body,bg=PANEL,padx=10,pady=10);mid=tk.Frame(body,bg=PANEL,padx=8,pady=8);right=tk.Frame(body,bg=PANEL,padx=10,pady=10);body.add(left,width=235,minsize=170);body.add(mid,width=755,minsize=400);body.add(right,width=320,minsize=250)
         tk.Label(left,text='HOLOMEMS',fg=ACC,bg=PANEL,font=('Segoe UI',11,'bold')).pack(anchor='w');self.search=tk.StringVar();ttk.Entry(left,textvariable=self.search).pack(fill='x',pady=8);self.search.trace_add('write',lambda *_:self.populate())
@@ -101,6 +103,10 @@ class Viewer:
                     if self.cid and card in self.current_board()[1].values():
                         self.draw();self.update_art_panel()
                     continue
+                if k=='sprites_ready':
+                    self.photo_cache.clear();self.reload_sprites()
+                    if self.cid:self.draw()
+                    continue
                 if k=='cache_done':
                     self.syncing=False;self.sync_button.configure(state='normal');self.cancel_button.configure(state='disabled')
                     self.cache_status.set(v);self.photo_cache.clear();self.reload_sprites()
@@ -147,6 +153,25 @@ class Viewer:
         for n,c in sorted(p.items()):
             self.cards.insert('','end',iid=n,values=(n,m.card_name(c)));self.request_art(c)
         self.info('Select any node or connector.\nPreview changes are local only.\n\n'+'\n'.join(w));self.update_art_panel();self.draw()
+    def extract_game_ui(self):
+        if self.syncing:return
+        if not find_game(ART_CACHE):
+            folder=filedialog.askdirectory(title='Select hololive Dreams Steam game folder')
+            if not folder:return
+            try:set_game_folder(ART_CACHE,folder)
+            except ValueError as exc:messagebox.showerror('Invalid game folder',str(exc));return
+        self.syncing=True;self.sync_stop.clear();self.sync_button.configure(state='disabled');self.cancel_button.configure(state='normal')
+        def worker():
+            try:
+                result=self.scan_local_ui()
+                msg=f"Game UI cache · {result['count']} extracted · {len(result['missing'])} expected sprites missing"
+            except Exception as exc:msg='Game UI extraction failed: '+type(exc).__name__
+            self.q.put(('cache_done',msg))
+        threading.Thread(target=worker,daemon=True).start()
+    def scan_local_ui(self):
+        result=extract_local(ART_CACHE,stop=self.sync_stop,progress=lambda i,n,name:self.q.put(('cache_progress',(i,n,0,0,'Reading Steam UI: '+name))))
+        self.q.put(('sprites_ready',None))
+        return result
     def start_sync(self,refresh=False):
         if self.syncing:return
         self.syncing=True;self.sync_stop.clear();self.sync_button.configure(state='disabled');self.cancel_button.configure(state='normal')
@@ -158,11 +183,14 @@ class Viewer:
         def worker():
             try:
                 m=load_master(lambda x:self.q.put(('cache_progress',(0,1,0,0,x))),update=refresh)[0] if refresh or master is None else master
+                try:local=self.scan_local_ui()
+                except Exception:local={'count':0,'missing':[],'found':False}
+                if self.sync_stop.is_set():self.q.put(('cache_done','Cancelled; completed artwork retained'));return
                 cards=sorted(((cid,row.get('assetId')) for cid,row in m.cards.items()),key=lambda x:(x[0] not in equipped,x[0]))
                 result=self.art.sync(cards,progress=lambda *v:self.q.put(('cache_progress',v)),
                                      on_card=lambda c,p:self.q.put(('cache_card',(c,p))),stop=self.sync_stop,refresh=refresh)
                 label='Cancelled; cached files retained' if result['cancelled'] else 'Artwork sync complete'
-                msg=f"{label} · {result['ready']} ready · {result['unavailable']} unavailable · {result['board_assets']} board · {result['card_variants']} extra card assets"
+                msg=f"{label} · {result['ready']} ready · {result['unavailable']} unavailable · {result['board_assets']} board · {result['card_variants']} extra card assets · {local['count']} local UI sprites"
             except Exception as exc:msg='Artwork sync failed: '+type(exc).__name__+' · retry with Download / update all art'
             self.q.put(('cache_done',msg))
         threading.Thread(target=worker,daemon=True).start()
@@ -172,6 +200,26 @@ class Viewer:
         if key not in self.sprite_lookup:
             self.sprite_lookup[key]=self.art.override_path(key,self.sprite_overrides) or auto()
         return self.sprite_lookup[key]
+    def named_sprite(self,name,size,*,muted=False):
+        if not name:return None
+        path=self.sprite_path('exact:'+name,lambda:find_exact(self.sprite_rows,name))
+        return self.local_photo(path,size,muted=muted)
+    def grid_photo(self,width,height):
+        path=self.sprite_path('exact:ui_700_pattern_graph',lambda:find_exact(self.sprite_rows,'ui_700_pattern_graph'))
+        if not path:return None
+        key=('game-grid',str(path),width,height)
+        if key in self.photo_cache:return self.photo_cache[key]
+        try:
+            with Image.open(path) as im:
+                tile=im.convert('RGBA');tile.thumbnail((56,56),Image.Resampling.LANCZOS)
+                tile.putalpha(tile.getchannel('A').point(lambda a:int(a*.18)))
+            result=Image.new('RGBA',(width,height))
+            for x in range(0,width,tile.width):
+                for y in range(0,height,tile.height):result.paste(tile,(x,y))
+            photo=ImageTk.PhotoImage(result)
+            if len(self.photo_cache)>=512:self.photo_cache.clear()
+            self.photo_cache[key]=photo;return photo
+        except Exception:return None
     def local_photo(self,path,size,*,cover=False,muted=False):
         if not path:return None
         key=(str(path),size,cover,muted)
@@ -369,39 +417,75 @@ class Viewer:
                 mixed='#'+''.join(f'{int(int(color[i:i+2],16)*.65+255*.35):02x}' for i in (0,2,4))
                 c.create_polygon(0,height*.27,width*.22,height*.28,width*.55,height*.26,width,height*.28,width,height*.73,width*.65,height*.72,width*.25,height*.74,0,height*.73,fill=mixed,outline='')
                 c.create_text(width/2,height*.50,text=m.name(self.cid),fill='#f8eef3',font=('Segoe UI',max(18,min(58,int(width/max(9,len(m.name(self.cid)))*1.1))),'bold'))
+            grid=self.grid_photo(width,height)
+            if grid:self.images.append(grid);c.create_image(width/2,height/2,image=grid)
+            elif not bg:
                 for x in range(12,width,28):
                     for y in range(12,height,28):
                         c.create_line(x-2,y,x+2,y,fill='#becddd');c.create_line(x,y-2,x,y+2,fill='#becddd')
         visible=set(pos) if self.locked.get() else released|set(pairs)
-        if not style:
-            for n,k in m.paths(self.cid):
-                if n not in visible or k not in visible:continue
-                both=n in released and k in released
+        sparkle=self.named_sprite('ui_710_img_kira',(max(4,int(z*.16)),max(4,int(z*.16)))) if style else None
+        if sparkle:self.images.append(sparkle)
+        for n,k in m.paths(self.cid):
+            if n not in visible or k not in visible:continue
+            both=n in released and k in released
+            if style:
+                if sparkle:
+                    x1,y1=xy(pos[n]);x2,y2=xy(pos[k]);c.create_image((x1+x2)/2,(y1+y2)/2,image=sparkle,tags=('board',))
+            else:
                 c.create_line(*xy(pos[n]),*xy(pos[k]),fill=COLORS.get(n[:1],'#65768f') if both and n[:1]==k[:1] else '#53657c' if both else '#263247',width=max(2,z*.15),tags=('board',))
         covered=set()
         if self.selected in pairs and self.ranges.get():
             card=pairs[self.selected];covered=m.coverage(self.cid,self.selected,card,self.s.owned.get(card,{}))
         for n,p in pos.items():
             if n not in visible:continue
-            unlocked=n in released;equipped=bool(pairs.get(n));x,y=xy(p);node=m.node(self.cid,n);effect=m.node_effects.get(node.get('skillTreeEffectId'),{});grade=int(node.get('grade',1));r=z*(.44 if grade>=3 or n.startswith('S-') else .34 if grade==2 else .28);color=COLORS.get(n[:1],'#9aacc5');tag='node:'+n;tags=('board',tag)
+            unlocked=n in released;equipped=bool(pairs.get(n));x,y=xy(p);node=m.node(self.cid,n);effect=m.node_effects.get(node.get('skillTreeEffectId'),{});grade=int(node.get('grade',1));r=z*(.44 if n.startswith('S-') else .46 if grade>=2 else .32);color=COLORS.get(n[:1],'#9aacc5');tag='node:'+n;tags=('board',tag)
             if n in covered:c.create_oval(x-r-3,y-r-3,x+r+3,y+r+3,fill='#ac81ed',outline='#fff4c4',width=2,tags=tags)
             outline='#fff4c4' if equipped else '#f7faff' if n==self.selected else color if unlocked else '#9aafc4' if style else '#47536a'
             fill='#8b61ca' if equipped else color if unlocked else '#b6c6d9' if style else '#263247'
-            make=c.create_rectangle if n.startswith('S') else c.create_oval
-            make(x-r,y-r,x+r,y+r,fill=fill,outline=outline,width=2 if equipped or n==self.selected else 1,tags=tags)
-            photo=None
+            size=max(9,int(r*2));socket=n.startswith('S-')
+            shell=self.named_sprite(shell_asset(n,grade,unlocked or equipped),(size,size)) if style else None
+            if shell:
+                self.images.append(shell);c.create_image(x,y,image=shell,tags=tags)
+            else:
+                make=c.create_rectangle if socket else c.create_oval
+                make(x-r,y-r,x+r,y+r,fill=fill,outline=outline,width=2 if equipped or n==self.selected else 1,tags=tags)
+            if shell and n==self.selected:c.create_oval(x-r-2,y-r-2,x+r+2,y+r+2,outline='#fff4c4',width=2,tags=tags)
+            photo=None;inner_photo=None
             if equipped:
-                self.request_art(pairs[n]);photo=self.photo(pairs[n],(max(12,int(r*1.9)),max(12,int(r*1.9))))
-            elif style:
-                key=sprite_key(n,node,effect);path=self.sprite_path(key,lambda:find_node(self.sprite_rows,n,node,effect))
-                photo=self.local_photo(path,(max(8,int(r*1.8)),max(8,int(r*1.8))),muted=not unlocked)
+                self.request_art(pairs[n]);photo=self.photo(pairs[n],(max(12,int(size*.82)),max(12,int(size*.82))))
+            elif style and not socket:
+                key=sprite_key(n,node,effect)
+                choice_key='effect-art:'+key+':'+str(effect.get('liveActiveSkillId',''))
+                if choice_key not in self.sprite_lookup:
+                    self.sprite_lookup[choice_key]=effect_art(self.sprite_rows,effect)
+                main,inner,art_name=self.sprite_lookup[choice_key]
+                override=self.art.override_path(key,self.sprite_overrides)
+                if override:main=override;inner=None
+                path=main or self.sprite_path(key,lambda:find_node(self.sprite_rows,n,node,effect))
+                glyphsize=max(7,int(size*.66));shadow_size=max(8,int(size*.76))
+                shadow=self.named_sprite(art_name+'_shadow' if art_name else None,(shadow_size,shadow_size),muted=not unlocked)
+                if shadow:self.images.append(shadow);c.create_image(x,y,image=shadow,tags=tags)
+                photo=self.local_photo(path,(glyphsize,glyphsize),muted=not unlocked)
+                inner_size=max(5,int(glyphsize*.659))
+                inner_photo=self.local_photo(inner,(inner_size,inner_size),muted=not unlocked)
+            elif style and socket:
+                # The official socket and lock are complete sprites.
+                if not shell:photo=self.named_sprite('ui_999_ico_plus' if unlocked else 'ui_999_ico_lock',(max(8,int(size*.6)),max(8,int(size*.6))))
             if photo:
                 self.images.append(photo);c.create_image(x,y,image=photo,tags=tags)
-            elif style or equipped or z>=28:
-                label='◆' if equipped else glyph(effect,n) if style else n.split('-')[-1]
+                if inner_photo:self.images.append(inner_photo);c.create_image(x,y-glyphsize*.05,image=inner_photo,tags=tags)
+            elif (style and not (socket and shell)) or equipped or (not style and z>=28):
+                label='◆' if equipped else ('+' if unlocked else '▣') if socket else glyph(effect,n) if style else n.split('-')[-1]
                 c.create_text(x,y,text=label,fill='#ffffff' if style or equipped else BG if unlocked else FG,font=('Segoe UI',max(6,int(r*.9)),'bold'),tags=tags)
-            if style and grade>=2 and not n.startswith('S-'):
-                c.create_text(x,y+r*.70,text='•'*grade,fill='#fff5d5',font=('Segoe UI',max(4,int(r*.55))),tags=tags)
+            if style and not socket:
+                star_size=max(5,int(size*.25))
+                star=self.named_sprite('ui_710_img_star',(star_size,star_size),muted=not unlocked)
+                if star:
+                    self.images.append(star)
+                    for i in range(max(1,grade)):
+                        c.create_image(x+(i-(max(1,grade)-1)/2)*star_size,y+r*.82,image=star,tags=tags)
+                elif grade>=2:c.create_text(x,y+r*.70,text='•'*grade,fill='#fff5d5',font=('Segoe UI',max(4,int(r*.55))),tags=tags)
         c.create_text(width/2,14,text='Drag to move · wheel to zoom · click a node to inspect',fill='#475d79' if style else '#8295b0',font=('Segoe UI',9))
 if __name__=='__main__':
     root=tk.Tk();app=Viewer(root);root.protocol('WM_DELETE_WINDOW',lambda:(app.sync_stop.set(),app.art_pool.shutdown(wait=False,cancel_futures=True),root.destroy()));root.mainloop()

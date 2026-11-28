@@ -5,6 +5,7 @@ from threading import Lock
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from urllib.parse import urlparse
 from PIL import Image
+from game_sprites import sprite_wanted,cached_rows
 
 CACHE=Path(__file__).resolve().parent/'art_cache'
 MAX_BYTES=25*1024*1024
@@ -36,7 +37,7 @@ def card_variants(entries,cards):
             and not re.search(r'\.(?:acb|awb|usm|mp4|ogg|wav)$',e.name,re.I)
             and pattern.search(e.name.casefold())]
 def board_assets(entries):
-    return [(g,e) for g,e in entries if BOARD_RE.search(e.name) and not re.search(r'\.(?:acb|awb|usm|mp4|ogg|wav)$',e.name,re.I)]
+    return [(g,e) for g,e in entries if (BOARD_RE.search(e.name) or sprite_wanted(e.name) or sprite_wanted(Path(e.name).stem) or re.search(r'(?:^|[_/])ui[_-](?:700|710)(?:[_./-]|$)',e.name,re.I)) and not re.search(r'\.(?:acb|awb|usm|mp4|ogg|wav)$',e.name,re.I)]
 def fingerprint(group,entry):
     return digest('|'.join((group,entry.name,str(getattr(entry,'md5','') or getattr(entry,'objectName','') or entry.url),str(getattr(entry,'size',0)))))
 def read_json(path,default):
@@ -158,7 +159,7 @@ class Artwork:
         for name,key in sorted(rows.items()):
             if not isinstance(key,str) or not re.fullmatch(r'[a-f0-9]{64}',key):continue
             for path in self._cached_entry(key):out.append((name+' / '+path.stem,path))
-        return out
+        return cached_rows(CACHE)+out
     def sync(self,cards,progress=lambda *args:None,on_card=lambda *args:None,stop=None,refresh=True):
         """Cache all master cards and matching board image bundles, with bounded parallelism."""
         entries=self.catalog_entries(refresh=refresh)

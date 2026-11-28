@@ -51,4 +51,40 @@ class StyleTests(unittest.TestCase):
             a=artwork.Artwork();p=Path(tmp)/'sprite.png';p.write_bytes(b'example')
             a.set_sprite('socket',p);self.assertEqual(a.override_path('socket',a.sprite_overrides()),p)
             a.set_sprite('socket',None);self.assertIsNone(a.override_path('socket',a.sprite_overrides()))
+class OfficialSpriteTests(unittest.TestCase):
+    def test_exact_sprite_names(self):
+        from board_style import find_exact,find_node,effect_asset,shell_asset
+        e={'effectType':'SkillTreeEffectType_SKILL_TREE_EFFECT_TYPE_LIVE_SCORE_BONUS_ADD_PERMIL_UP_BY_MUSIC_SKILL_TREE_CHARACTER_AND_MUSIC_SINGER_TYPE','iconAssetIdSuffix':'-solo'}
+        name='img_skill_icon_tree_livescorebonusaddpermilupbymusicskilltreecharacterandmusicsingertype-solo'
+        self.assertEqual(effect_asset(e),name)
+        rows=[(name+' / 000_'+name,Path('cdn.png')),('Steam UI / '+name,Path('local.png')),('Steam UI / '+name+'_shadow',Path('shadow.png'))]
+        self.assertEqual(find_node(rows,'R-001',{},e),Path('local.png'))
+        self.assertEqual(find_exact(rows,name+'_shadow'),Path('shadow.png'))
+        self.assertEqual(shell_asset('R-001',1,True),'ui_710_ico_node_red_lv1')
+        self.assertEqual(shell_asset('Y-001',2,False),'ui_710_ico_node_yellow_deactive_lv2')
+        self.assertEqual(shell_asset('S-001',1,False),'ui_710_ico_socket_lock')
+    def test_skill_frame(self):
+        from board_style import effect_art
+        e={'effectType':'SkillTreeEffectType_SKILL_TREE_EFFECT_TYPE_LIVE_DECK_LEADER_ACTIVE_SKILL_LEVEL_UP','liveActiveSkillId':'live_active_skill-skill_tree-life_recovery'}
+        main='img_skill_icon_tree_livedeckleaderactiveskilllevelup'
+        inner='img_skill_icon_active_liferecovery'
+        rows=[('Steam UI / '+main,Path('frame.png')),('Steam UI / '+inner,Path('skill.png'))]
+        self.assertEqual(effect_art(rows,e),(Path('frame.png'),Path('skill.png'),main))
+        e['effectType']='SkillTreeEffectType_SKILL_TREE_EFFECT_TYPE_LIVE_DECK_LEADER_ACTIVE_SKILL_ADDITION'
+        self.assertEqual(effect_art(rows,e),(Path('skill.png'),None,inner))
+    def test_new_catalog_filter(self):
+        es=[('bundle',entry('img_skill_icon_tree_performanceup')),('bundle',entry('ui_710_ico_node_red_lv1')),('bundle',entry('ui_700_pattern_graph')),('bundle',entry('img_card_foo'))]
+        self.assertEqual(len(artwork.board_assets(es)),3)
+    def test_find_game_library(self):
+        from game_sprites import find_game,set_game_folder,sprite_wanted
+        with tempfile.TemporaryDirectory() as tmp:
+            root=Path(tmp);steam=root/'Steam';lib=root/'Library';cache=root/'cache';apps=steam/'steamapps';apps.mkdir(parents=True)
+            (apps/'libraryfolders.vdf').write_text('"path" "'+str(lib)+'"')
+            install=lib/'steamapps'/'common'/'hololiveDreams';aa=install/'hololive-Dreams_Data'/'StreamingAssets'/'aa'/'StandaloneWindows64';aa.mkdir(parents=True)
+            (aa/'sample.bundle').write_bytes(b'test')
+            self.assertEqual(find_game(cache,[steam]),aa)
+            self.assertEqual(set_game_folder(cache,install),aa)
+            self.assertEqual(find_game(cache,[]),aa)
+        self.assertTrue(sprite_wanted('ui_710_ico_node_blue_lv2'))
+        self.assertFalse(sprite_wanted('img_card_full_xyz'))
 if __name__=='__main__':unittest.main()

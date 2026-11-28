@@ -1,4 +1,4 @@
-# Holoboard Viewer v0.5
+# Holoboard Viewer v0.6
 
 A read-only Windows desktop prototype. **No .hdbest import or export.** It uses the public HolodoriDB profile export library's client and parser directly in memory; the exporter CLI is not run.
 
@@ -47,3 +47,11 @@ Run offline model tests with `py -3 -m unittest -v test_board_data`.
 - Missing/ambiguous assets keep the fallback rendering. No new dependencies or account writes.
 
 - Locked node artwork is displayed with reduced opacity. Copy asset names in the gallery produces a list of extracted asset names for diagnosing the exact icon/background mapping.
+
+## v0.6 — original game sprites
+- The board effect art uses the actual `img_skill_icon_tree_<effectType without underscores><iconAssetIdSuffix>` asset names, including shadows. The downloader now recognizes these names and `ui_700_*` / `ui_710_*` board assets.
+- Built-in node shells, stars, locks and the graph pattern are also extracted directly from the installed Steam game, via UnityPy and its Addressables bundles (`hololive-Dreams_Data/StreamingAssets/aa`). The **Extract game UI** button detects Steam libraries or lets you select the game folder. **Download / update all art** performs this extraction before CDN downloads when the game is detected. No game files are modified. Only relevant textures are written; unchanged bundle scans are reused.
+- Game-style rendering uses the original unlocked/locked red, blue, green and yellow shells by grade, actual effect glyphs, socket artwork, stars and graph tile when present. The original complete member-name background is not yet identified; the viewer retains its member-color fallback and the gallery allows selection of discovered background candidates.
+- Asset name evidence: [Holobuilder UI inventory](https://github.com/JSarvise/holobuilder/blob/824f76a471adb047dbb54e988514cb0d163299c7/tools/refresh/ui_assets.json), [Holobuilder UI extraction](https://github.com/JSarvise/holobuilder/blob/824f76a471adb047dbb54e988514cb0d163299c7/tools/refresh/ui_assets.py), [Holodori Planner effect naming](https://github.com/totallynottuco/holodori-planner/blob/main/source/hololive/vendor/shared/account-data.ts). No third-party extracted images are committed; extraction runs on your PC.
+
+- Skill-grant nodes use their actual active-skill icon; level-up frames can contain that icon. The path sparkle is drawn between adjacent coordinates when available; the adjacency remains illustrative rather than a verified unlock graph.
