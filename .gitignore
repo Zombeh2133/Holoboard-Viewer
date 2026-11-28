@@ -8,3 +8,4 @@ __pycache__/
 .env.*
 *.log
 DC*
+art_cache/

@@ -9,4 +9,18 @@ class Tests(unittest.TestCase):
         s=demo();x=Snapshot({'userCharacterList':[{'characterId':'unknown'}]},s.master);self.assertEqual(x.ids,['unknown']);self.assertTrue(x.board('unknown')[2])
     def test_read_only(self):
         self.assertEqual(ALLOWED,{'rpc.api.Auth/Login','rpc.api.Master/Get','rpc.api.User/Get'})
+    def test_coverage_and_potential(self):
+        s=demo();m=s.master;card='demo-card';cid='demo-ina'
+        self.assertEqual(m.active_connector(card,{'potentialUpgradeCount':4})['level'],1)
+        self.assertEqual(m.active_connector(card,{'potentialUpgradeCount':5})['level'],2)
+        self.assertIsNone(m.active_connector(card,{}))
+        self.assertEqual(m.coverage(cid,'S-001',card,s.owned[card]),{'R-001','R-002'})
+        self.assertEqual(len(s.node_sources(cid,'R-001')),1)
+        self.assertEqual(s.node_sources(cid,'R-003'),[])
+        self.assertEqual(s.node_sources(cid,'R-001',{}),[])
+        self.assertEqual(s.board(cid)[1],{'S-001':card})
+    def test_paths(self):
+        m=demo().master;edges=m.paths('demo-ina')
+        self.assertIn(('S-001','R-001'),edges)
+        self.assertNotIn(('S-001','R-003'),edges)
 if __name__=='__main__':unittest.main()

@@ -9,6 +9,8 @@ if not exist vendor\holodori-profile-export\holodori_profile_export\client.py po
 if errorlevel 1 goto fail
 .venv\Scripts\python.exe -m pip install -r vendor\holodori-profile-export\requirements.txt
 if errorlevel 1 goto fail
+.venv\Scripts\python.exe -m pip install Pillow
+if errorlevel 1 goto fail
 echo Setup complete. Run Start.bat.
 pause
 exit /b 0

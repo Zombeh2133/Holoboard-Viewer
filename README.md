@@ -1,4 +1,4 @@
-# Holoboard Viewer v0.1
+# Holoboard Viewer v0.2
 
 A read-only Windows desktop prototype. **No .hdbest import or export.** It uses the public HolodoriDB profile export library's client and parser directly in memory; the exporter CLI is not run.
 
@@ -8,7 +8,7 @@ A read-only Windows desktop prototype. **No .hdbest import or export.** It uses 
 3. Sign into your own Steam copy of hololive Dreams at least once, close the game, choose the correct region (`us`, `as`, or `jp`), and click **Read live account**. The upstream Steam helper reads the newest local DC login file. Authentication may affect an existing game session. Wrong-region credentials may fail.
 4. Select a Holomem, click nodes and equipped connectors, use Fit or zoom, and inspect details. Demo is synthetic, runs offline and needs no credentials. To run it without setup, use `py -3 viewer.py`.
 
-The first live read downloads public master tables from HolodoriDB/holodori-db-eng-diff. The tables are cached locally; uncheck Refresh master data to reuse them. The master tables are a public English data snapshot and may lag game updates or differ from JP. Missing coordinates and unmatched connector lists are reported, not invented. The diagram shows actual master coordinates (Flip Y available); connector offset overlays are previews. The active connector effect-level mapping and precise in-game orientation are not verified; all available effect levels are shown. No account data is written to disk by this viewer. The upstream schema library caches public schema only.
+The first live read downloads public master tables from HolodoriDB/holodori-db-eng-diff. The tables are cached locally; uncheck Refresh master data to reuse them. The master tables are a public English data snapshot and may lag game updates or differ from JP. Missing coordinates and unmatched connector lists are reported, not invented. The diagram shows actual master coordinates (Flip Y available); connector offset overlays are previews. Connector effect levels are resolved from CardPotential when available; the master-data range and inferred adjacent-coordinate paths are illustrative. Base bonuses and individual connector effects are displayed separately; exact stacking and final totals are not verified. No account data is written to disk by this viewer. The upstream schema library caches public schema only.
 
 ## Safety and scope
 Use only with your own account. The application allows only Auth/Login, Master/Get and User/Get; it contains no board mutation, transfer or preset calls. No account secret is requested in the UI or sent anywhere other than the selected game server by the upstream login helper. No automated refresh or polling of the game. Unofficial API access may be restricted by game terms; use at your discretion. Live authentication and rendering against a real account were not tested in the authoring environment.
@@ -19,3 +19,10 @@ Use only with your own account. The application allows only Auth/Login, Master/G
 - https://github.com/HolodoriDB/holodori-db-eng-diff
 
 Run offline model tests with `py -3 -m unittest -v test_board_data`.
+
+## v0.2
+- Centered board with geometric neighbor paths and resize support.
+- Public CDN artwork cached locally; failures fall back to connector symbols. Downloads run off the UI thread. Run Setup.bat again to ensure Pillow is installed.
+- Connector coverage rings, active effect level from CardPotential, per-node base effect and overlapping connector descriptions.
+- Local-only preview on unlocked connector sockets; select an owned card or remove it, then reset to the actual live snapshot. Preview is not an authoritative validation of server placement rules and never writes to the game.
+- No exact game bonus stacking or in-game apply functionality yet.

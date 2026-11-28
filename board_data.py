@@ -6,7 +6,7 @@ ROOT=Path(__file__).resolve().parent
 CACHE=ROOT/'master_cache'
 UPSTREAM=ROOT/'vendor'/'holodori-profile-export'
 BASE='https://raw.githubusercontent.com/HolodoriDB/holodori-db-eng-diff/main/'
-TABLES='Character Card SkillTreeNode SkillTreeNodePosition SkillTreeConnectEffect SkillTreeConnectEffectExtent SkillTreeEffect LangCard_Eng LangGeneratedSkillTreeEffect_Eng LangGeneratedSkillTreeConnectEffect_Eng'.split()
+TABLES='Character Card CardPotential SkillTreeNode SkillTreeNodePosition SkillTreeConnectEffect SkillTreeConnectEffectExtent SkillTreeEffect LangCard_Eng LangGeneratedSkillTreeEffect_Eng LangGeneratedSkillTreeConnectEffect_Eng'.split()
 ALLOWED={'rpc.api.Auth/Login','rpc.api.Master/Get','rpc.api.User/Get'}
 COLORS={'R':'#e87580','B':'#6aa8ee','G':'#6cc6a1','Y':'#e8c66c','S':'#bca1f5'}
 
@@ -17,7 +17,7 @@ def load_master(progress=lambda x:None, update=True):
         if update or not f.exists():
             progress('Loading public master data: '+name)
             try:
-                req=urllib.request.Request(BASE+f.name,headers={'User-Agent':'HoloboardViewer/0.1'})
+                req=urllib.request.Request(BASE+f.name,headers={'User-Agent':'HoloboardViewer/0.2'})
                 with urllib.request.urlopen(req,timeout=25) as r: raw=r.read(12*1024*1024+1)
                 if len(raw)>12*1024*1024 or not isinstance(json.loads(raw),list): raise ValueError('Invalid master table')
                 tmp=f.with_suffix('.tmp');tmp.write_bytes(raw);tmp.replace(f)
@@ -56,6 +56,10 @@ class Master:
         for r in t.get('SkillTreeNodePosition',[]):self.positions[r['groupId']][r['skillTreeNodeGroupId']]=(int(r.get('positionX',0)),int(r.get('positionY',0)))
         for r in t.get('SkillTreeConnectEffect',[]):self.effects[r['id']][int(r.get('level',1))]=r
         for r in t.get('SkillTreeConnectEffectExtent',[]):self.extents[r['groupId']].append((int(r.get('positionX',0)),int(r.get('positionY',0))))
+        self.potential=defaultdict(list)
+        for r in t.get('CardPotential',[]):
+            if r.get('effectType','').endswith('_SKILL_TREE_CONNECT_EFFECT_LEVEL_UP'):
+                self.potential[r['groupId']].append((int(r['upgradeCount']),int(r['value'])))
         self.node_effects={r['id']:r for r in t.get('SkillTreeEffect',[])}
         self.lang={r['id']:re.sub(r'\[/?highlight\]','',str(r.get('text',''))) for k in TABLES if k.startswith('Lang') for r in t.get(k,[])}
     def name(self,c):return self.characters.get(c,{}).get('nameEng') or c
@@ -63,6 +67,26 @@ class Master:
     def node(self,c,n):
         rows=self.nodes.get(n,[]);return next((r for r in rows if c in r.get('characterIds',[])),next((r for r in rows if not r.get('characterIds')),{}))
     def board_positions(self,c):return self.positions.get(self.characters.get(c,{}).get('skillTreeNodePositionGroupId'),{})
+    def paths(self,c):
+        """Geometric neighbors only; the schema has no explicit path edges."""
+        pos=self.board_positions(c); reverse={v:k for k,v in pos.items()}
+        return [(n,reverse[(x+dx,y+dy)]) for n,(x,y) in pos.items()
+                for dx,dy in ((1,0),(0,1)) if (x+dx,y+dy) in reverse]
+    def active_connector(self,c,owned):
+        card=self.cards.get(c,{})
+        levels=self.effects.get(card.get('skillTreeConnectEffectId'),{})
+        if not levels or 'potentialUpgradeCount' not in owned:return None
+        count=int(owned['potentialUpgradeCount'])
+        # CardPotential stores the resulting level (2 at potential 5).
+        level=max([1]+[v for threshold,v in self.potential.get(card.get('cardPotentialGroupId'),[]) if count>=threshold])
+        return levels.get(level)
+    def coverage(self,c,node,card,owned):
+        """Return nodes at the active effect's relative master coordinates."""
+        pos=self.board_positions(c);effect=self.active_connector(card,owned)
+        if node not in pos or not effect:return set()
+        x,y=pos[node];offsets=self.extents.get(effect.get('skillTreeConnectEffectExtentGroupId'),[])
+        cells={(x+dx,y+dy) for dx,dy in offsets}
+        return {n for n,coord in pos.items() if coord in cells}
     def connector(self,c):
         card=self.cards.get(c,{});levels=self.effects.get(card.get('skillTreeConnectEffectId'),{})
         texts=[(l,self.lang.get(r.get('descriptionLangId'),r.get('connectEffectType','Unknown'))) for l,r in sorted(levels.items())]
@@ -82,9 +106,20 @@ class Snapshot:
         pairs=dict(zip(nodes,cards));missing=(released|set(nodes))-set(self.master.board_positions(c))
         if missing:warn.append('Missing master coordinates: '+', '.join(sorted(missing)))
         return released,pairs,warn
+    def node_sources(self,c,node,pairs=None):
+        released,actual,_=self.board(c)
+        if node not in released:return []
+        pairs=actual if pairs is None else pairs
+        out=[]
+        for socket,card in pairs.items():
+            owned=self.owned.get(card,{})
+            effect=self.master.active_connector(card,owned)
+            if effect and node in self.master.coverage(c,socket,card,owned):
+                out.append((socket,card,effect))
+        return out
 
 def demo():
     cid='demo-ina';coords=[('S-001',0,0),('S-002',2,0),('R-001',0,1),('R-002',0,2),('R-003',0,3),('B-001',1,0),('B-002',3,0),('Y-001',-1,0),('Y-002',-2,0),('G-001',0,-1),('G-002',0,-2)]
-    t={'Character':[{'id':cid,'nameEng':'Ina (demo fixture)','skillTreeNodePositionGroupId':'demo'}], 'SkillTreeNode':[{'groupId':n,'grade':1} for n,x,y in coords], 'SkillTreeNodePosition':[{'groupId':'demo','skillTreeNodeGroupId':n,'positionX':x,'positionY':y} for n,x,y in coords], 'Card':[{'id':'demo-card','characterId':cid,'nameLangId':'name','skillTreeConnectEffectId':'effect'}], 'SkillTreeConnectEffect':[{'id':'effect','level':1,'descriptionLangId':'desc','skillTreeConnectEffectExtentGroupId':'shape'}], 'SkillTreeConnectEffectExtent':[{'groupId':'shape','positionY':1},{'groupId':'shape','positionY':2}], 'LangCard_Eng':[{'id':'name','text':'Example connector'}], 'LangGeneratedSkillTreeConnectEffect_Eng':[{'id':'desc','text':'Example effect (not game data)'}]}
+    t={'Character':[{'id':cid,'nameEng':'Ina (demo fixture)','skillTreeNodePositionGroupId':'demo'}], 'SkillTreeNode':[{'groupId':n,'grade':1} for n,x,y in coords], 'SkillTreeNodePosition':[{'groupId':'demo','skillTreeNodeGroupId':n,'positionX':x,'positionY':y} for n,x,y in coords], 'Card':[{'id':'demo-card','characterId':cid,'nameLangId':'name','skillTreeConnectEffectId':'effect','cardPotentialGroupId':'demo-potential'}], 'CardPotential':[{'groupId':'demo-potential','upgradeCount':5,'value':'2','effectType':'CardPotentialEffectType_CARD_POTENTIAL_EFFECT_TYPE_SKILL_TREE_CONNECT_EFFECT_LEVEL_UP'}], 'SkillTreeConnectEffect':[{'id':'effect','level':1,'descriptionLangId':'desc','skillTreeConnectEffectExtentGroupId':'shape','effectPermilUp':'1000'},{'id':'effect','level':2,'descriptionLangId':'desc2','skillTreeConnectEffectExtentGroupId':'shape','effectPermilUp':'1500'}], 'SkillTreeConnectEffectExtent':[{'groupId':'shape','positionY':1},{'groupId':'shape','positionY':2}], 'LangCard_Eng':[{'id':'name','text':'Example connector'}], 'LangGeneratedSkillTreeConnectEffect_Eng':[{'id':'desc','text':'Example effect (not game data)'},{'id':'desc2','text':'Example stronger effect (not game data)'}]}
     d={'userProfile':{'name':'DEMO'},'userCardList':[{'cardId':'demo-card','potentialUpgradeCount':2}],'userCharacterSkillTreeList':[{'characterId':cid,'releasedSkillTreeNodeGroupIds':['S-001','S-002','R-001','R-002','B-001','Y-001','G-001'],'connectedSkillTreeNodeGroupIds':['S-001'],'connectedSkillTreeNodeCardIds':['demo-card']}]}
     return Snapshot(d,Master(t))
