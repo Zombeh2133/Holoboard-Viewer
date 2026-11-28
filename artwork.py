@@ -33,7 +33,9 @@ def card_variants(entries,cards):
     return [(g,e) for g,e in entries if 'card' in e.name.casefold()
             and ('img' in e.name.casefold() or 'image' in e.name.casefold())
             and not any(x in e.name.casefold() for x in ('frame','skill','mask','effect','badge'))
-            and not re.search(r'\.(?:acb|awb|usm|mp4|ogg|wav)
+            and not re.search(r'\.(?:acb|awb|usm|mp4|ogg|wav)$',e.name,re.I)
+            and pattern.search(e.name.casefold())]
+def board_assets(entries):
     return [(g,e) for g,e in entries if BOARD_RE.search(e.name) and not re.search(r'\.(?:acb|awb|usm|mp4|ogg|wav)$',e.name,re.I)]
 def fingerprint(group,entry):
     return digest('|'.join((group,entry.name,str(getattr(entry,'md5','') or getattr(entry,'objectName','') or entry.url),str(getattr(entry,'size',0)))))
