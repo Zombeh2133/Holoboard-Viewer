@@ -9,14 +9,21 @@ from board_data import COLORS,Snapshot,load_master,read_live,demo
 BG='#101522'; PANEL='#202a3a'; FG='#e9eef8'; ACC='#85cdf7'
 class Viewer:
     def __init__(self,root):
-        self.root=root;root.title('Holoboard Viewer v0.2 — read only');root.geometry('1320x820');root.minsize(1000,620);root.configure(bg=BG)
-        self.s=None;self.cid=None;self.selected=None;self.zoom=25;self.q=Queue();self.ids=[];self.art=Artwork();self.art_pool=ThreadPoolExecutor(max_workers=1);self.art_paths={};self.art_pending=set();self.images=[];self.preview={};self.is_demo=False;self.resize_job=None
+        self.root=root;root.title('Holoboard Viewer v0.3 — read only');root.geometry('1320x820');root.minsize(1000,620);root.configure(bg=BG)
+        self.s=None;self.cid=None;self.selected=None;self.zoom=25;self.q=Queue();self.ids=[];self.art=Artwork();self.art_pool=ThreadPoolExecutor(max_workers=1);self.art_paths={};self.art_pending=set();self.images=[];self.preview={};self.is_demo=False;self.resize_job=None;self.syncing=False;self.sync_stop=threading.Event();self.photo_cache={}
         st=ttk.Style();st.theme_use('clam');st.configure('.',background=PANEL,foreground=FG,fieldbackground=BG,font=('Segoe UI',10));st.configure('TButton',padding=6);st.configure('Treeview',background=BG,fieldbackground=BG,foreground=FG,rowheight=26);st.map('Treeview',background=[('selected','#345476')])
         top=tk.Frame(root,bg=BG,padx=15,pady=12);top.pack(fill='x');tk.Label(top,text='HOLOBOARD / VIEWER',font=('Segoe UI',20,'bold'),bg=BG,fg=FG).pack(side='left')
         self.region=tk.StringVar(value='us');ttk.Combobox(top,textvariable=self.region,values=['us','as','jp'],state='readonly',width=5).pack(side='right')
         self.read=ttk.Button(top,text='Read live account',command=self.start);self.read.pack(side='right',padx=5);self.demo=ttk.Button(top,text='Demo',command=lambda:self.set_snapshot(demo(),'DEMO · synthetic fixture only'));self.demo.pack(side='right')
-        self.update=tk.BooleanVar(value=True);ttk.Checkbutton(top,text='Refresh master data',variable=self.update).pack(side='right',padx=10)
+        self.update=tk.BooleanVar(value=False);ttk.Checkbutton(top,text='Refresh master data',variable=self.update).pack(side='right',padx=10)
         self.status=tk.StringVar(value='Select region and read your Steam account. No profile imports.');tk.Label(root,textvariable=self.status,bg='#273a54',fg=FG,anchor='w',padx=15,pady=10).pack(fill='x')
+        cachebar=tk.Frame(root,bg=PANEL,padx=12,pady=5);cachebar.pack(fill='x')
+        self.cache_status=tk.StringVar(value='Artwork cache · download all cards and board assets once')
+        tk.Label(cachebar,textvariable=self.cache_status,fg=FG,bg=PANEL,anchor='w').pack(side='left',fill='x',expand=True)
+        self.cache_progress=ttk.Progressbar(cachebar,length=150,mode='determinate');self.cache_progress.pack(side='left',padx=8)
+        self.sync_button=ttk.Button(cachebar,text='Download / update all art',command=lambda:self.start_sync(refresh=True));self.sync_button.pack(side='left',padx=4)
+        self.cancel_button=ttk.Button(cachebar,text='Cancel',command=self.sync_stop.set,state='disabled');self.cancel_button.pack(side='left')
+        ttk.Button(cachebar,text='Board art gallery',command=self.gallery).pack(side='left',padx=4)
         body=tk.PanedWindow(root,bg=BG,sashwidth=5);body.pack(fill='both',expand=True,padx=10,pady=10)
         left=tk.Frame(body,bg=PANEL,padx=10,pady=10);mid=tk.Frame(body,bg=PANEL,padx=8,pady=8);right=tk.Frame(body,bg=PANEL,padx=10,pady=10);body.add(left,width=235,minsize=170);body.add(mid,width=755,minsize=400);body.add(right,width=320,minsize=250)
         tk.Label(left,text='HOLOMEMS',fg=ACC,bg=PANEL,font=('Segoe UI',11,'bold')).pack(anchor='w');self.search=tk.StringVar();ttk.Entry(left,textvariable=self.search).pack(fill='x',pady=8);self.search.trace_add('write',lambda *_:self.populate())
@@ -51,13 +58,31 @@ class Viewer:
             while True:
                 k,v=self.q.get_nowait()
                 if k=='status':self.status.set(v);continue
+                if k=='cache_progress':
+                    done,total,ok,failed,name=v
+                    self.cache_progress.configure(maximum=max(1,total),value=done)
+                    self.cache_status.set(f'Artwork {done}/{total} · {ok} ready · {failed} unavailable · '+name[:38]);continue
+                if k=='cache_card':
+                    card,path=v;self.art_paths[card]=path;self.art_pending.discard(card)
+                    if self.cid and card in self.current_board()[1].values():
+                        self.draw();self.update_art_panel()
+                    continue
+                if k=='cache_done':
+                    self.syncing=False;self.sync_button.configure(state='normal');self.cancel_button.configure(state='disabled')
+                    self.cache_status.set(v);self.photo_cache.clear()
+                    if self.cid:self.draw();self.update_art_panel()
+                    continue
                 if k=='art':
                     card,path=v;self.art_pending.discard(card);self.art_paths[card]=path
                     if self.cid:
                         self.draw();self.update_art_panel()
                     continue
                 self.read.configure(state='normal');self.demo.configure(state='normal')
-                if k=='result':self.set_snapshot(*v)
+                if k=='result':
+                    self.set_snapshot(*v)
+                    # Automatically warm the cache after a live read, using the
+                    # saved catalog. Manual update checks for new CDN revisions.
+                    if not self.syncing:self.start_sync(refresh=False)
                 else:self.status.set('Read failed — previous view retained');messagebox.showerror('Unable to read account',v+'\nCheck setup, region, internet and local Steam login.')
         except Empty:pass
         self.root.after(100,self.poll)
@@ -88,9 +113,54 @@ class Viewer:
         for n,c in sorted(p.items()):
             self.cards.insert('','end',iid=n,values=(n,m.card_name(c)));self.request_art(c)
         self.info('Select any node or connector.\nPreview changes are local only.\n\n'+'\n'.join(w));self.update_art_panel();self.draw()
+    def start_sync(self,refresh=False):
+        if self.syncing:return
+        self.syncing=True;self.sync_stop.clear();self.sync_button.configure(state='disabled');self.cancel_button.configure(state='normal')
+        self.cache_status.set('Preparing full artwork cache…')
+        master=self.s.master if self.s and not self.is_demo else None
+        equipped=set()
+        if self.s and not self.is_demo:
+            for cid in self.s.ids:equipped.update(self.s.board(cid)[1].values())
+        def worker():
+            try:
+                m=load_master(lambda x:self.q.put(('cache_progress',(0,1,0,0,x))),update=refresh)[0] if refresh or master is None else master
+                cards=sorted(((cid,row.get('assetId')) for cid,row in m.cards.items()),key=lambda x:(x[0] not in equipped,x[0]))
+                result=self.art.sync(cards,progress=lambda *v:self.q.put(('cache_progress',v)),
+                                     on_card=lambda c,p:self.q.put(('cache_card',(c,p))),stop=self.sync_stop,refresh=refresh)
+                label='Cancelled; cached files retained' if result['cancelled'] else 'Artwork sync complete'
+                msg=f"{label} · {result['ready']} ready · {result['unavailable']} unavailable · {result['board_assets']} board · {result['card_variants']} extra card assets"
+            except Exception as exc:msg='Artwork sync failed: '+type(exc).__name__+' · retry with Download / update all art'
+            self.q.put(('cache_done',msg))
+        threading.Thread(target=worker,daemon=True).start()
+    def gallery(self):
+        dialog=tk.Toplevel(self.root);dialog.title('Cached board artwork');dialog.geometry('850x580');dialog.configure(bg=PANEL)
+        rows=self.art.gallery();filtered=[];term=tk.StringVar()
+        ttk.Entry(dialog,textvariable=term).pack(fill='x',padx=12,pady=8)
+        body=tk.Frame(dialog,bg=PANEL);body.pack(fill='both',expand=True,padx=12,pady=8)
+        lb=tk.Listbox(body,bg=BG,fg=FG,width=46,exportselection=False);lb.pack(side='left',fill='both')
+        panel=tk.Label(body,bg=BG,fg=FG,text='Select a cached sprite',wraplength=360);panel.pack(side='right',fill='both',expand=True)
+        def populate(*_):
+            lb.delete(0,'end');filtered.clear()
+            for name,path in rows:
+                if term.get().casefold() in name.casefold():filtered.append((name,path));lb.insert('end',name)
+            if not filtered:panel.configure(text='No matching cached board images',image='');panel.image=None
+        def select(*_):
+            if not lb.curselection():return
+            name,path=filtered[lb.curselection()[0]]
+            try:
+                with Image.open(path) as im:im.thumbnail((420,440),Image.Resampling.LANCZOS);panel.image=ImageTk.PhotoImage(im.copy())
+                panel.configure(image=panel.image,text=name,compound='top')
+            except Exception:panel.configure(image='',text='Unable to display image')
+        term.trace_add('write',populate);lb.bind('<<ListboxSelect>>',select);populate()
+        tk.Label(dialog,text='Discovered catalog assets; exact in-game node sprite mapping is not verified.',bg=PANEL,fg=FG).pack(pady=5)
     def request_art(self,card):
-        if self.is_demo or not self.show_art.get() or card in self.art_pending or card in self.art_paths:return
-        self.art_pending.add(card);asset=self.s.master.cards.get(card,{}).get('assetId')
+        if self.is_demo or not self.show_art.get() or card in self.art_pending:return
+        asset=self.s.master.cards.get(card,{}).get('assetId')
+        if self.art_paths.get(card):return
+        path=self.art.cached(card,asset)
+        if path:self.art_paths[card]=path;return
+        if self.syncing or card in self.art_paths:return
+        self.art_pending.add(card)
         def worker():
             try:path=self.art.get(card,asset)
             except Exception:path=None
@@ -99,9 +169,13 @@ class Viewer:
     def photo(self,card,size):
         path=self.art_paths.get(card)
         if not path or not self.show_art.get():return None
+        key=(str(path),size)
+        if key in self.photo_cache:return self.photo_cache[key]
         try:
             with Image.open(path) as im:
-                im.thumbnail(size,Image.Resampling.LANCZOS);return ImageTk.PhotoImage(im.copy())
+                im.thumbnail(size,Image.Resampling.LANCZOS);photo=ImageTk.PhotoImage(im.copy())
+            if len(self.photo_cache)>=256:self.photo_cache.clear()
+            self.photo_cache[key]=photo;return photo
         except Exception:return None
     def update_art_panel(self):
         self.panel_image=None
@@ -212,4 +286,4 @@ class Viewer:
             c.tag_bind(tag,'<Button-1>',lambda event,n=n:self.inspect(n))
         c.create_text(width/2,14,text='Coordinate paths · purple rings show selected connector range',fill='#8295b0',font=('Segoe UI',9))
 if __name__=='__main__':
-    root=tk.Tk();app=Viewer(root);root.protocol('WM_DELETE_WINDOW',lambda:(app.art_pool.shutdown(wait=False,cancel_futures=True),root.destroy()));root.mainloop()
+    root=tk.Tk();app=Viewer(root);root.protocol('WM_DELETE_WINDOW',lambda:(app.sync_stop.set(),app.art_pool.shutdown(wait=False,cancel_futures=True),root.destroy()));root.mainloop()

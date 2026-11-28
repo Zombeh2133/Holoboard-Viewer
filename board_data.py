@@ -1,7 +1,7 @@
 """Read-only snapshot and public master metadata."""
 from collections import defaultdict
 from pathlib import Path
-import json, sys, re, urllib.request
+import json, sys, re, urllib.request, tempfile
 ROOT=Path(__file__).resolve().parent
 CACHE=ROOT/'master_cache'
 UPSTREAM=ROOT/'vendor'/'holodori-profile-export'
@@ -20,7 +20,10 @@ def load_master(progress=lambda x:None, update=True):
                 req=urllib.request.Request(BASE+f.name,headers={'User-Agent':'HoloboardViewer/0.2'})
                 with urllib.request.urlopen(req,timeout=25) as r: raw=r.read(12*1024*1024+1)
                 if len(raw)>12*1024*1024 or not isinstance(json.loads(raw),list): raise ValueError('Invalid master table')
-                tmp=f.with_suffix('.tmp');tmp.write_bytes(raw);tmp.replace(f)
+                with tempfile.NamedTemporaryFile(dir=CACHE,delete=False) as stream:
+                    stream.write(raw);tmp=Path(stream.name)
+                try:tmp.replace(f)
+                finally:tmp.unlink(missing_ok=True)
             except Exception:
                 if not f.exists():raise RuntimeError('Cannot download '+name+'. Check internet access.') from None
                 stale.append(name)

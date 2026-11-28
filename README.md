@@ -1,4 +1,4 @@
-# Holoboard Viewer v0.2
+# Holoboard Viewer v0.3
 
 A read-only Windows desktop prototype. **No .hdbest import or export.** It uses the public HolodoriDB profile export library's client and parser directly in memory; the exporter CLI is not run.
 
@@ -26,3 +26,10 @@ Run offline model tests with `py -3 -m unittest -v test_board_data`.
 - Connector coverage rings, active effect level from CardPotential, per-node base effect and overlapping connector descriptions.
 - Local-only preview on unlocked connector sockets; select an owned card or remove it, then reset to the actual live snapshot. Preview is not an authoritative validation of server placement rules and never writes to the game.
 - No exact game bonus stacking or in-game apply functionality yet.
+
+## v0.3 — bulk artwork cache
+- **Download / update all art** works without a game login. It refreshes the public catalog, caches a representative image for every card in the master database (including unowned cards), prefetches additional matching card image variants (such as full art and thumbnails), and extracts all readable sprites/textures from matching board/skill-tree image bundles.
+- After reading a live account, the app automatically warms artwork using the locally saved catalog, prioritizing currently equipped cards. The viewer stays responsive while the four-worker queue runs.
+- Cached images and catalog are stored under `art_cache/`, excluded from Git. Asset identity includes catalog hash/object name, so unchanged assets are reused and updated ones are fetched on an explicit update. Existing v0.2 images remain usable during sync. Cancellation preserves completed entries. Progress reports unavailable entries; the initial sync may take substantial time and disk space.
+- **Board art gallery** browses extracted board sprites offline. Board bundle discovery is name-based, and exact node sprite mapping is not yet verified: the live board still uses the existing vector node rendering. The first release does not claim to include assets not discovered by these catalog names.
+- Master refresh defaults off (existing local tables are reused); enable it when the game adds cards, or use Download / update all art to refresh the public master tables and catalog together. No new dependencies beyond v0.2.
