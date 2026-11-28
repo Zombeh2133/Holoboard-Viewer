@@ -1,0 +1,90 @@
+"""Read-only snapshot and public master metadata."""
+from collections import defaultdict
+from pathlib import Path
+import json, sys, re, urllib.request
+ROOT=Path(__file__).resolve().parent
+CACHE=ROOT/'master_cache'
+UPSTREAM=ROOT/'vendor'/'holodori-profile-export'
+BASE='https://raw.githubusercontent.com/HolodoriDB/holodori-db-eng-diff/main/'
+TABLES='Character Card SkillTreeNode SkillTreeNodePosition SkillTreeConnectEffect SkillTreeConnectEffectExtent SkillTreeEffect LangCard_Eng LangGeneratedSkillTreeEffect_Eng LangGeneratedSkillTreeConnectEffect_Eng'.split()
+ALLOWED={'rpc.api.Auth/Login','rpc.api.Master/Get','rpc.api.User/Get'}
+COLORS={'R':'#e87580','B':'#6aa8ee','G':'#6cc6a1','Y':'#e8c66c','S':'#bca1f5'}
+
+def load_master(progress=lambda x:None, update=True):
+    CACHE.mkdir(exist_ok=True); t={}; stale=[]
+    for name in TABLES:
+        f=CACHE/(name+'.json')
+        if update or not f.exists():
+            progress('Loading public master data: '+name)
+            try:
+                req=urllib.request.Request(BASE+f.name,headers={'User-Agent':'HoloboardViewer/0.1'})
+                with urllib.request.urlopen(req,timeout=25) as r: raw=r.read(12*1024*1024+1)
+                if len(raw)>12*1024*1024 or not isinstance(json.loads(raw),list): raise ValueError('Invalid master table')
+                tmp=f.with_suffix('.tmp');tmp.write_bytes(raw);tmp.replace(f)
+            except Exception:
+                if not f.exists():raise RuntimeError('Cannot download '+name+'. Check internet access.') from None
+                stale.append(name)
+        t[name]=[x.get('data',x) for x in json.loads(f.read_text(encoding='utf-8'))]
+    return Master(t),stale
+
+def read_live(region, progress=lambda x:None):
+    if not UPSTREAM.is_dir():raise RuntimeError('Run Setup.bat before connecting.')
+    sys.path.insert(0,str(UPSTREAM))
+    from holodori_profile_export.client import GameClient
+    from holodori_profile_export.sources.steam import read_credential
+    from holodori_profile_export import profile
+    class ReadOnlyClient(GameClient):
+        def call(self,method,body=b'',token=None):
+            if method not in ALLOWED:raise RuntimeError('Blocked non-read RPC: '+method)
+            return super().call(method,body,token)
+    progress('Reading local Steam login…')
+    credential=read_credential()
+    try:
+        with ReadOnlyClient(region) as client:
+            progress('Authenticating with game server…');token=client.auth_login(credential)
+            if not token:raise RuntimeError('Login returned no session. Check region and Steam login.')
+            progress('Reading all Holoboards with User/Get…')
+            data=profile.build(client.user_get(token))['payload']['userData']
+            return {k:data.get(k,[] if k.endswith('List') else {}) for k in ('user','userProfile','userCharacterList','userCardList','userCharacterSkillTreeList')}
+    finally:del credential
+
+class Master:
+    def __init__(self,t):
+        self.characters={r['id']:r for r in t.get('Character',[])};self.cards={r['id']:r for r in t.get('Card',[])}
+        self.nodes=defaultdict(list);self.positions=defaultdict(dict);self.effects=defaultdict(dict);self.extents=defaultdict(list)
+        for r in t.get('SkillTreeNode',[]):self.nodes[r['groupId']].append(r)
+        for r in t.get('SkillTreeNodePosition',[]):self.positions[r['groupId']][r['skillTreeNodeGroupId']]=(int(r.get('positionX',0)),int(r.get('positionY',0)))
+        for r in t.get('SkillTreeConnectEffect',[]):self.effects[r['id']][int(r.get('level',1))]=r
+        for r in t.get('SkillTreeConnectEffectExtent',[]):self.extents[r['groupId']].append((int(r.get('positionX',0)),int(r.get('positionY',0))))
+        self.node_effects={r['id']:r for r in t.get('SkillTreeEffect',[])}
+        self.lang={r['id']:re.sub(r'\[/?highlight\]','',str(r.get('text',''))) for k in TABLES if k.startswith('Lang') for r in t.get(k,[])}
+    def name(self,c):return self.characters.get(c,{}).get('nameEng') or c
+    def card_name(self,c):return self.lang.get(self.cards.get(c,{}).get('nameLangId')) or c
+    def node(self,c,n):
+        rows=self.nodes.get(n,[]);return next((r for r in rows if c in r.get('characterIds',[])),next((r for r in rows if not r.get('characterIds')),{}))
+    def board_positions(self,c):return self.positions.get(self.characters.get(c,{}).get('skillTreeNodePositionGroupId'),{})
+    def connector(self,c):
+        card=self.cards.get(c,{});levels=self.effects.get(card.get('skillTreeConnectEffectId'),{})
+        texts=[(l,self.lang.get(r.get('descriptionLangId'),r.get('connectEffectType','Unknown'))) for l,r in sorted(levels.items())]
+        shapes={tuple(sorted(self.extents.get(r.get('skillTreeConnectEffectExtentGroupId'),[]))) for r in levels.values()}
+        return card,texts,list(next(iter(shapes))) if len(shapes)==1 else []
+
+class Snapshot:
+    def __init__(self,data,m):
+        self.master=m;self.profile=data.get('userProfile',{});self.owned={r['cardId']:r for r in data.get('userCardList',[]) if r.get('cardId')}
+        self.boards={r['characterId']:r for r in data.get('userCharacterSkillTreeList',[]) if r.get('characterId')}
+        self.ids=sorted(set(self.boards)|{r['characterId'] for r in data.get('userCharacterList',[]) if r.get('characterId')},key=lambda c:m.name(c).casefold())
+    def board(self,c):
+        b=self.boards.get(c)
+        if b is None:return set(),{},['No board record was returned for this Holomem.']
+        released=set(b.get('releasedSkillTreeNodeGroupIds',[]));nodes=b.get('connectedSkillTreeNodeGroupIds',[]);cards=b.get('connectedSkillTreeNodeCardIds',[]);warn=[]
+        if len(nodes)!=len(cards) or len(set(nodes))!=len(nodes):return released,{},['Cannot pair connector IDs: '+str(nodes)+' / '+str(cards)]
+        pairs=dict(zip(nodes,cards));missing=(released|set(nodes))-set(self.master.board_positions(c))
+        if missing:warn.append('Missing master coordinates: '+', '.join(sorted(missing)))
+        return released,pairs,warn
+
+def demo():
+    cid='demo-ina';coords=[('S-001',0,0),('S-002',2,0),('R-001',0,1),('R-002',0,2),('R-003',0,3),('B-001',1,0),('B-002',3,0),('Y-001',-1,0),('Y-002',-2,0),('G-001',0,-1),('G-002',0,-2)]
+    t={'Character':[{'id':cid,'nameEng':'Ina (demo fixture)','skillTreeNodePositionGroupId':'demo'}], 'SkillTreeNode':[{'groupId':n,'grade':1} for n,x,y in coords], 'SkillTreeNodePosition':[{'groupId':'demo','skillTreeNodeGroupId':n,'positionX':x,'positionY':y} for n,x,y in coords], 'Card':[{'id':'demo-card','characterId':cid,'nameLangId':'name','skillTreeConnectEffectId':'effect'}], 'SkillTreeConnectEffect':[{'id':'effect','level':1,'descriptionLangId':'desc','skillTreeConnectEffectExtentGroupId':'shape'}], 'SkillTreeConnectEffectExtent':[{'groupId':'shape','positionY':1},{'groupId':'shape','positionY':2}], 'LangCard_Eng':[{'id':'name','text':'Example connector'}], 'LangGeneratedSkillTreeConnectEffect_Eng':[{'id':'desc','text':'Example effect (not game data)'}]}
+    d={'userProfile':{'name':'DEMO'},'userCardList':[{'cardId':'demo-card','potentialUpgradeCount':2}],'userCharacterSkillTreeList':[{'characterId':cid,'releasedSkillTreeNodeGroupIds':['S-001','S-002','R-001','R-002','B-001','Y-001','G-001'],'connectedSkillTreeNodeGroupIds':['S-001'],'connectedSkillTreeNodeCardIds':['demo-card']}]}
+    return Snapshot(d,Master(t))

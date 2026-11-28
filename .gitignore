@@ -1,0 +1,10 @@
+.venv/
+vendor/
+master_cache/
+__pycache__/
+*.py[cod]
+*.hdbest
+.env
+.env.*
+*.log
+DC*
