@@ -45,4 +45,37 @@ class Tests(unittest.TestCase):
     def test_card_elsewhere(self):
         p,d=fixture();d['userCharacterSkillTreeList'].append({'characterId':'chr-00002','releasedSkillTreeNodeGroupIds':[],'connectedSkillTreeNodeGroupIds':['S-001'],'connectedSkillTreeNodeCardIds':[B]})
         self.assertFalse(plan(p,d)[0][0].ready)
+    def test_node_operations(self):
+        p,d=fixture();p['characters'][CID]['selectedNodeIds']=['G-002']
+        changes,a,r=plan(p,d);self.assertEqual((a,r),(1,1))
+        nodes={c.kind:c for c in changes if c.kind!='connect'}
+        self.assertEqual(nodes['release'].socket,'G-002');self.assertEqual(nodes['reset'].socket,'G-001')
+        self.assertTrue(all(c.ready for c in nodes.values()))
+        self.assertEqual(confirm_single(p,d,'TEST',nodes['reset']),nodes['reset'])
+    def test_socket_reset_blocked(self):
+        p,d=fixture();board=d['userCharacterSkillTreeList'][0]
+        board['releasedSkillTreeNodeGroupIds'].append('S-002')
+        board['connectedSkillTreeNodeGroupIds'].append('S-002');board['connectedSkillTreeNodeCardIds'].append(B)
+        changes,_,_=plan(p,d)
+        self.assertFalse(next(c for c in changes if c.kind=='reset').ready)
+    def test_rpc_and_verification(self):
+        import copy
+        from board_import import rpc_request,verify_change
+        class Codec:
+            @staticmethod
+            def string_field(n,v):return (n,v)
+            @staticmethod
+            def message(*args):return args
+        p,d=fixture();p['characters'][CID]['selectedNodeIds']=['G-002']
+        changes,_,_=plan(p,d)
+        for kind,name,node in [('release','ReleaseNode','G-002'),('reset','ResetNode','G-001')]:
+            c=next(x for x in changes if x.kind==kind)
+            self.assertEqual(rpc_request(c,Codec),('rpc.api.SkillTree/'+name,((1,CID),(2,node))))
+            after=copy.deepcopy(d);released=after['userCharacterSkillTreeList'][0]['releasedSkillTreeNodeGroupIds']
+            if kind=='release':released.append(node)
+            else:released.remove(node)
+            self.assertEqual(verify_change(c,d,after),(True,[]))
+            released.append('Y-001')
+            self.assertEqual(verify_change(c,d,after),(True,[CID]))
+            self.assertEqual(verify_change(c,d,d),(False,[CID]))
 if __name__=='__main__':unittest.main()

@@ -1,13 +1,13 @@
-"""Minimal Windows GUI for the Hoshidori JSON connector proof of concept."""
+"""Minimal Windows GUI for Hoshidori JSON single-operation tests."""
 import sys,threading,queue
 from pathlib import Path
 import tkinter as tk
 from tkinter import ttk,filedialog,messagebox
-from board_import import load_profiles,plan,live_state,confirm_single
+from board_import import load_profiles,plan,live_state,confirm_single,rpc_request,verify_change,RPC_METHODS
 
 ROOT=Path(__file__).resolve().parent
 UPSTREAM=ROOT/'vendor'/'holodori-profile-export'
-CONNECT='rpc.api.SkillTree/ConnectNode'
+WRITE_METHODS=set(RPC_METHODS.values())
 
 def with_account(region,operation):
     if not UPSTREAM.is_dir():raise RuntimeError('Run Setup.bat first.')
@@ -17,20 +17,20 @@ def with_account(region,operation):
     from holodori_profile_export import proto,profile
     class LimitedClient(GameClient):
         def call(self,method,body=b'',token=None):
-            if method not in {'rpc.api.Auth/Login','rpc.api.Master/Get','rpc.api.User/Get',CONNECT}:raise RuntimeError('RPC not allowed')
+            if method not in ({'rpc.api.Auth/Login','rpc.api.Master/Get','rpc.api.User/Get'}|WRITE_METHODS):raise RuntimeError('RPC not allowed')
             return super().call(method,body,token)
     with LimitedClient(region) as client:
         token=client.auth_login(read_credential())
         if not token:raise RuntimeError('No authenticated session')
         def read():return profile.build(client.user_get(token))['payload']['userData']
-        def connect(change):
-            body=proto.message(proto.string_field(1,change.character),proto.string_field(2,change.socket),proto.string_field(3,change.after))
-            return client.call(CONNECT,body,token)
-        return operation(read,connect)
+        def modify(change):
+            method,body=rpc_request(change,proto)
+            return client.call(method,body,token)
+        return operation(read,modify)
 
 class App:
     def __init__(self,root):
-        self.root=root;root.title('Holoboard JSON Uploader — single connector test');root.geometry('1110x620')
+        self.root=root;root.title('Holoboard JSON Uploader — node and connector test');root.geometry('1230x660')
         self.profiles=[];self.changes=[];self.validated=None;self.busy=False;self.q=queue.Queue()
         top=ttk.Frame(root,padding=10);top.pack(fill='x')
         self.region=tk.StringVar(value='us')
@@ -39,16 +39,16 @@ class App:
         self.open=ttk.Button(top,text='Open Hoshidori JSON',command=self.load);self.open.pack(side='left',padx=5)
         self.selection=ttk.Combobox(top,state='readonly',width=40);self.selection.pack(side='left',padx=5);self.selection.bind('<<ComboboxSelected>>',lambda _:self.invalidate())
         self.validate=ttk.Button(top,text='Compare with game',command=self.compare,state='disabled');self.validate.pack(side='left',padx=5)
-        self.apply=ttk.Button(top,text='Apply ONE selected connector',command=self.write,state='disabled');self.apply.pack(side='left',padx=5)
+        self.apply=ttk.Button(top,text='Apply ONE selected change',command=self.write,state='disabled');self.apply.pack(side='left',padx=5)
         self.status=tk.StringVar(value='Open a holodori-node-profiles v1 JSON file. No artwork or asset downloads.')
         ttk.Label(root,textvariable=self.status,wraplength=1050,padding=10).pack(fill='x')
-        columns=('character','socket','before','after','status')
+        columns=('character','node','operation','before','after','status')
         self.table=ttk.Treeview(root,columns=columns,show='headings',selectmode='browse')
-        for k,w in zip(columns,(105,70,260,260,260)):
+        for k,w in zip(columns,(100,70,100,235,235,315)):
             self.table.heading(k,text=k.title());self.table.column(k,width=w,anchor='w')
         self.table.pack(fill='both',expand=True,padx=10,pady=5);self.table.bind('<<TreeviewSelect>>',lambda _:self.buttons())
         self.log=tk.Text(root,height=7,state='disabled',wrap='word');self.log.pack(fill='x',padx=10,pady=5)
-        ttk.Label(root,text='Node purchases, resets, removals and multi-board writes are disabled in this first test.',padding=8).pack(fill='x')
+        ttk.Label(root,text='One operation per confirmation. Node unlocks may spend materials; resets may affect dependent nodes. Connector removals and bulk writes are disabled.',padding=8).pack(fill='x')
         root.after(100,self.poll)
     def note(self,msg):
         self.log.configure(state='normal');self.log.insert('end',msg+'\n');self.log.see('end');self.log.configure(state='disabled')
@@ -89,29 +89,31 @@ class App:
     def show(self,profile,region,data):
         uid,_,_=live_state(data);self.changes,add,remove=plan(profile,data);self.validated=(profile,region,uid)
         self.table.delete(*self.table.get_children())
-        for i,c in enumerate(self.changes):self.table.insert('','end',iid=str(i),values=(c.character,c.socket,c.before or 'Empty',c.after or 'Empty',c.issue or 'Ready'))
-        ready=sum(c.ready for c in self.changes)
-        self.status.set(f"{data.get('userProfile',{}).get('name','')} · {uid} · {region.upper()} | {ready} eligible connector changes, {add} node additions and {remove} node removals (nodes not applied)")
-        self.note('Compared live state. Unchanged connectors are omitted.')
+        for i,c in enumerate(self.changes):self.table.insert('','end',iid=str(i),values=(c.character,c.socket,{'connect':'Connector','release':'Unlock','reset':'Reset'}[c.kind],c.before or 'Empty',c.after or 'Empty',c.issue or ('Ready — server checks apply' if c.kind!='connect' else 'Ready')))
+        ready=sum(c.ready and c.kind=='connect' for c in self.changes)
+        nodes=sum(c.ready and c.kind!='connect' for c in self.changes)
+        self.status.set(f"{data.get('userProfile',{}).get('name','')} · {uid} · {region.upper()} | {ready} eligible connector changes, {add} node additions and {remove} node removals ({nodes} eligible node operations)")
+        self.note('Compared live state. Unchanged nodes and connectors are omitted.')
     def write(self):
         sel=self.table.selection()
         if not sel or not self.validated:return
         change=self.changes[int(sel[0])]
         if not change.ready:return
         profile,region,uid=self.validated
-        if not messagebox.askyesno('Confirm live write',f'Account {uid} ({region.upper()})\n{change.character} / {change.socket}\n{change.before or "Empty"} → {change.after}\n\nSend exactly one experimental game RPC? Unofficial access may violate game rules. No automatic retry.'):return
-        self.validated=None;self.status.set('Rechecking account and sending one connector request…')
+        warning={'connect':'Replace the selected connector.', 'release':'Unlock this node. The server may consume materials and enforce prerequisites.', 'reset':'Reset this node. The server may also reset dependent nodes or affect connectors and resources. Refunds are not guaranteed.'}[change.kind]
+        if not messagebox.askyesno('Confirm live '+change.kind,f'Account {uid} ({region.upper()})\n{change.character} / {change.socket}\n{change.before or "Empty"} → {change.after}\n\n{warning}\n\nSend exactly one experimental game RPC? Unofficial access may violate game rules. No automatic retry.'):return
+        self.validated=None;self.status.set('Rechecking account and sending one selected operation…')
         def job():
-            def op(read,connect):
+            def op(read,modify):
                 fresh=read();confirm_single(profile,fresh,uid,change)
-                try:connect(change)
+                try:modify(change)
                 except Exception:
                     # Do not retry a write when the transport outcome is uncertain.
                     raise RuntimeError('Write outcome unknown. Compare with game again before any further action.') from None
                 try:data=read()
                 except Exception:raise RuntimeError('Write sent; verification failed. Compare with game again.') from None
-                actual=live_state(data)[2].get(change.character,(set(),{}))[1].get(change.socket)
-                return ('write',profile,region,data,actual==change.after)
+                ok,collateral=verify_change(change,fresh,data)
+                return ('write',profile,region,data,ok,collateral)
             return with_account(region,op)
         self.task(job)
     def poll(self):
@@ -122,7 +124,11 @@ class App:
                     self.validated=None;self.status.set('Operation failed or unverified. Compare again.');self.note(v);messagebox.showerror('Operation failed',v)
                 elif v[0]=='compare':self.show(*v[1:])
                 else:
-                    _,p,r,data,ok=v;self.show(p,r,data);self.note('Verified: connector changed in live account.' if ok else 'Not verified: live connector does not match target.')
+                    _,p,r,data,ok,collateral=v;self.show(p,r,data)
+                    self.note('Verified: selected change matches live account.' if ok else 'Not verified: selected change does not match live account.')
+                    if collateral:
+                        self.note('Warning: additional board differences detected: '+', '.join(collateral))
+                        self.validated=None;messagebox.showwarning('Additional changes','Unexpected board differences detected. Compare again and inspect in game before continuing.')
                 self.buttons()
         except queue.Empty:pass
         self.root.after(100,self.poll)

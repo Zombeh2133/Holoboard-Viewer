@@ -1,4 +1,4 @@
-"""Hoshidori v1 parsing and conservative, single-connector change planning."""
+"""Hoshidori v1 parsing and single-operation change planning."""
 import json,re
 from pathlib import Path
 from dataclasses import dataclass
@@ -46,6 +46,7 @@ class Change:
     before:str
     after:str
     issue:str=''
+    kind:str='connect'
     @property
     def ready(self):return not self.issue and self.before!=self.after
 
@@ -71,7 +72,13 @@ def plan(profile,data):
         # S-001 is the root connector in the export and need not appear in selectedNodeIds.
         target=set(b['selectedNodeIds'])-{'S-001'}
         existing=released-{'S-001'}
-        node_add+=len(target-existing);node_remove+=len(existing-target)
+        additions=target-existing;removals=existing-target
+        node_add+=len(additions);node_remove+=len(removals)
+        for n in sorted(additions):
+            changes.append(Change(cid,n,'Locked','Unlocked','No live board for character' if live is None else '',kind='release'))
+        for n in sorted(removals):
+            issue='Socket has an equipped connector; reset blocked' if n in current else ''
+            changes.append(Change(cid,n,'Unlocked','Locked',issue,kind='reset'))
         for s,c in b['connectCards'].items():
             c=CARD_ALIASES.get(c,c)
             before=current.get(s,'')
@@ -92,3 +99,35 @@ def confirm_single(profile,fresh,expected_uid,change):
     changes,_,_=plan(profile,fresh)
     if not change.ready or change not in changes:raise ValueError('Selected change no longer matches live state; validate again')
     return change
+
+RPC_METHODS={'connect':'rpc.api.SkillTree/ConnectNode','release':'rpc.api.SkillTree/ReleaseNode','reset':'rpc.api.SkillTree/ResetNode'}
+
+def rpc_request(change,proto):
+    if not change.ready or change.kind not in RPC_METHODS:raise ValueError('Operation not eligible')
+    if not CHAR.fullmatch(change.character) or not NODE.fullmatch(change.socket):raise ValueError('Invalid node or character')
+    if change.kind!='connect' and change.socket=='S-001':raise ValueError('Root socket cannot be modified as a node')
+    parts=[proto.string_field(1,change.character),proto.string_field(2,change.socket)]
+    if change.kind=='connect':
+        if change.socket not in SOCKETS or not CARD.fullmatch(change.after):raise ValueError('Invalid connector')
+        parts.append(proto.string_field(3,change.after))
+    return RPC_METHODS[change.kind],proto.message(*parts)
+
+def verify_change(change,before,after):
+    uid,_,old=live_state(before);new_uid,_,new=live_state(after)
+    if uid!=new_uid:raise ValueError('Account changed during verification')
+    if change.character not in new:raise ValueError('Board missing during verification')
+    released,cards=new[change.character]
+    if change.kind=='connect':ok=cards.get(change.socket)==change.after
+    elif change.kind=='release':ok=change.socket in released
+    elif change.kind=='reset':ok=change.socket not in released
+    else:raise ValueError('Unknown operation')
+    expected_nodes,expected_cards=old[change.character]
+    expected_nodes=set(expected_nodes);expected_cards=dict(expected_cards)
+    if change.kind=='release':expected_nodes.add(change.socket)
+    elif change.kind=='reset':expected_nodes.discard(change.socket)
+    else:expected_cards[change.socket]=change.after
+    collateral=[]
+    for cid in sorted(set(old)|set(new)):
+        expected=(expected_nodes,expected_cards) if cid==change.character else old.get(cid)
+        if new.get(cid)!=expected:collateral.append(cid)
+    return ok,collateral
