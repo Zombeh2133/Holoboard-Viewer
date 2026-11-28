@@ -24,9 +24,21 @@ class Tests(unittest.TestCase):
         self.assertEqual(plan(p,d)[0],[])
         with self.assertRaises(ValueError):confirm_single(p,d,'TEST',changes[0])
     def test_alias_and_unowned(self):
-        p,d=fixture();p['characters'][CID]['connectCards']['S-001']='card-upcoming-summer-koyori'
+        p,d=fixture();p['characters'][CID]['connectCards']['S-001']='card-unknown-alias'
         self.assertFalse(plan(p,d)[0][0].ready)
         p,d=fixture();d['userCardList'].pop();self.assertFalse(plan(p,d)[0][0].ready)
+    def test_known_summer_alias(self):
+        from board_import import CARD_ALIASES
+        for alias,actual in CARD_ALIASES.items():
+            p,d=fixture();p['characters'][CID]['connectCards']['S-001']=alias
+            d['userCardList'].append({'cardId':actual})
+            d['userCharacterSkillTreeList'][0]['connectedSkillTreeNodeCardIds']=[actual]
+            self.assertEqual(plan(p,d)[0],[])
+            d['userCharacterSkillTreeList'][0]['connectedSkillTreeNodeCardIds']=[A]
+            self.assertEqual(plan(p,d)[0][0].after,actual)
+            self.assertTrue(plan(p,d)[0][0].ready)
+            d['userCardList'].pop()
+            self.assertFalse(plan(p,d)[0][0].ready)
     def test_omission_not_removal(self):
         p,d=fixture();p['characters'][CID]['connectCards']={}
         self.assertFalse(plan(p,d)[0][0].ready)

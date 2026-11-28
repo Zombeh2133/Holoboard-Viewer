@@ -7,6 +7,12 @@ CHAR=re.compile(r'chr-\d{5}')
 NODE=re.compile(r'[RB GYS]-\d{3}'.replace(' ',''))
 CARD=re.compile(r'card-\d{5}-\d-[a-z0-9]+-\d{4}-\d{2}')
 SOCKETS={'S-001','S-002','S-003','S-004'}
+# Hoshidori summer preview aliases, matched to live export and public Card/Character master rows.
+CARD_ALIASES={
+    'card-upcoming-summer-koyori':'card-00037-5-uniq-0086-00',
+    'card-upcoming-summer-polka':'card-00034-5-uniq-0090-00',
+    'card-upcoming-summer-kobo':'card-03009-5-uniq-0088-00',
+}
 
 def unique_object(items):
     result={}
@@ -66,6 +72,7 @@ def plan(profile,data):
         existing=released-{'S-001'}
         node_add+=len(target-existing);node_remove+=len(existing-target)
         for s,c in b['connectCards'].items():
+            c=CARD_ALIASES.get(c,c)
             before=current.get(s,'')
             issue=''
             if not CARD.fullmatch(c):issue='Unresolved card alias / nonstandard ID'
