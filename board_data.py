@@ -1,20 +1,23 @@
 """Read-only snapshot and public master metadata."""
 from collections import defaultdict
 from pathlib import Path
+from datetime import datetime, timezone
 import json, sys, re, urllib.request, tempfile
 ROOT=Path(__file__).resolve().parent
 CACHE=ROOT/'master_cache'
+SESSION=ROOT/'session_cache'/'last_snapshot.json'
 UPSTREAM=ROOT/'vendor'/'holodori-profile-export'
 BASE='https://raw.githubusercontent.com/HolodoriDB/holodori-db-eng-diff/main/'
 TABLES='Character Card CardPotential SkillTreeNode SkillTreeNodePosition SkillTreeConnectEffect SkillTreeConnectEffectExtent SkillTreeEffect LangCard_Eng LangGeneratedSkillTreeEffect_Eng LangGeneratedSkillTreeConnectEffect_Eng'.split()
 ALLOWED={'rpc.api.Auth/Login','rpc.api.Master/Get','rpc.api.User/Get'}
 COLORS={'R':'#e87580','B':'#6aa8ee','G':'#6cc6a1','Y':'#e8c66c','S':'#bca1f5'}
 
-def load_master(progress=lambda x:None, update=True):
+def load_master(progress=lambda x:None, update=True, *, offline=False):
     CACHE.mkdir(exist_ok=True); t={}; stale=[]
     for name in TABLES:
         f=CACHE/(name+'.json')
-        if update or not f.exists():
+        if offline and not f.is_file():raise RuntimeError('Cached master table missing: '+name)
+        if not offline and (update or not f.exists()):
             progress('Loading public master data: '+name)
             try:
                 req=urllib.request.Request(BASE+f.name,headers={'User-Agent':'HoloboardViewer/0.2'})
@@ -29,6 +32,62 @@ def load_master(progress=lambda x:None, update=True):
                 stale.append(name)
         t[name]=[x.get('data',x) for x in json.loads(f.read_text(encoding='utf-8'))]
     return Master(t),stale
+
+def snapshot_data(data):
+    """Persist only the fields needed to render a board; never session credentials."""
+    def rows(key,fields):
+        source=data.get(key,[])
+        if not isinstance(source,list):raise ValueError('Invalid '+key)
+        if any(not isinstance(row,dict) for row in source):raise ValueError('Invalid '+key+' row')
+        return [{k:row[k] for k in fields if k in row} for row in source]
+    profile=data.get('userProfile',{})
+    user=data.get('user',{})
+    if not isinstance(profile,dict) or not isinstance(user,dict):raise ValueError('Invalid account metadata')
+    out={
+        'user':{k:user[k] for k in ('publicUserId',) if k in user},
+        'userProfile':{k:profile[k] for k in ('name',) if k in profile},
+        'userCharacterList':rows('userCharacterList',('characterId',)),
+        'userCardList':rows('userCardList',('cardId','potentialUpgradeCount')),
+        'userCharacterSkillTreeList':rows('userCharacterSkillTreeList',('characterId','releasedSkillTreeNodeGroupIds','connectedSkillTreeNodeGroupIds','connectedSkillTreeNodeCardIds')),
+    }
+    # Keep a previous good snapshot if a live response is incomplete.
+    if 'userCharacterSkillTreeList' not in data or not (out['userCharacterList'] or out['userCharacterSkillTreeList']):
+        raise ValueError('Account snapshot contains no character or board data')
+    for key,id_key in [('userCharacterList','characterId'),('userCardList','cardId'),('userCharacterSkillTreeList','characterId')]:
+        for row in out[key]:
+            if not isinstance(row.get(id_key),str) or not row[id_key]:raise ValueError('Invalid '+id_key)
+            if key=='userCharacterSkillTreeList':
+                for field in ('releasedSkillTreeNodeGroupIds','connectedSkillTreeNodeGroupIds','connectedSkillTreeNodeCardIds'):
+                    value=row.get(field,[])
+                    if not isinstance(value,list) or any(not isinstance(x,str) for x in value):raise ValueError('Invalid '+field)
+    return out
+
+def save_session(region,data,*,now=None):
+    if region not in ('us','as','jp'):raise ValueError('Invalid region')
+    payload={'version':1,'region':region,'saved_at':(now or datetime.now(timezone.utc)).isoformat(),'data':snapshot_data(data)}
+    SESSION.parent.mkdir(parents=True,exist_ok=True)
+    temp=None
+    try:
+        with tempfile.NamedTemporaryFile(mode='w',encoding='utf-8',dir=SESSION.parent,delete=False) as stream:
+            temp=Path(stream.name);json.dump(payload,stream,ensure_ascii=False)
+        temp.replace(SESSION)
+    finally:
+        if temp is not None:temp.unlink(missing_ok=True)
+    return payload
+
+def load_session():
+    if not SESSION.is_file():return None
+    payload=json.loads(SESSION.read_text(encoding='utf-8'))
+    if not isinstance(payload,dict) or payload.get('version')!=1 or payload.get('region') not in ('us','as','jp'):
+        raise ValueError('Unsupported cached snapshot')
+    saved_at=datetime.fromisoformat(payload['saved_at'])
+    if saved_at.tzinfo is None:raise ValueError('Invalid snapshot timestamp')
+    data=snapshot_data(payload['data'])
+    master,_=load_master(update=False,offline=True)
+    return Snapshot(data,master),payload['region'],saved_at
+
+def clear_session():
+    SESSION.unlink(missing_ok=True)
 
 def read_live(region, progress=lambda x:None):
     if not UPSTREAM.is_dir():raise RuntimeError('Run Setup.bat before connecting.')

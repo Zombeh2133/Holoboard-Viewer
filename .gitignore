@@ -9,3 +9,4 @@ __pycache__/
 *.log
 DC*
 art_cache/
+session_cache/

@@ -5,16 +5,17 @@ import threading
 from concurrent.futures import ThreadPoolExecutor
 from PIL import Image,ImageTk
 from artwork import Artwork
-from board_data import COLORS,Snapshot,load_master,read_live,demo
+from board_data import COLORS,Snapshot,load_master,read_live,demo,save_session,load_session,clear_session
 BG='#101522'; PANEL='#202a3a'; FG='#e9eef8'; ACC='#85cdf7'
 class Viewer:
     def __init__(self,root):
-        self.root=root;root.title('Holoboard Viewer v0.3 — read only');root.geometry('1320x820');root.minsize(1000,620);root.configure(bg=BG)
-        self.s=None;self.cid=None;self.selected=None;self.zoom=25;self.q=Queue();self.ids=[];self.art=Artwork();self.art_pool=ThreadPoolExecutor(max_workers=1);self.art_paths={};self.art_pending=set();self.images=[];self.preview={};self.is_demo=False;self.resize_job=None;self.syncing=False;self.sync_stop=threading.Event();self.photo_cache={}
+        self.root=root;root.title('Holoboard Viewer v0.4 — read only');root.geometry('1320x820');root.minsize(1000,620);root.configure(bg=BG)
+        self.s=None;self.cid=None;self.selected=None;self.zoom=25;self.q=Queue();self.ids=[];self.art=Artwork();self.art_pool=ThreadPoolExecutor(max_workers=1);self.art_paths={};self.art_pending=set();self.images=[];self.preview={};self.is_demo=False;self.resize_job=None;self.syncing=False;self.sync_stop=threading.Event();self.photo_cache={};self.offline_snapshot=False;self.reading=False
         st=ttk.Style();st.theme_use('clam');st.configure('.',background=PANEL,foreground=FG,fieldbackground=BG,font=('Segoe UI',10));st.configure('TButton',padding=6);st.configure('Treeview',background=BG,fieldbackground=BG,foreground=FG,rowheight=26);st.map('Treeview',background=[('selected','#345476')])
         top=tk.Frame(root,bg=BG,padx=15,pady=12);top.pack(fill='x');tk.Label(top,text='HOLOBOARD / VIEWER',font=('Segoe UI',20,'bold'),bg=BG,fg=FG).pack(side='left')
         self.region=tk.StringVar(value='us');ttk.Combobox(top,textvariable=self.region,values=['us','as','jp'],state='readonly',width=5).pack(side='right')
-        self.read=ttk.Button(top,text='Read live account',command=self.start);self.read.pack(side='right',padx=5);self.demo=ttk.Button(top,text='Demo',command=lambda:self.set_snapshot(demo(),'DEMO · synthetic fixture only'));self.demo.pack(side='right')
+        self.read=ttk.Button(top,text='Refresh live account',command=self.start);self.read.pack(side='right',padx=5);self.demo=ttk.Button(top,text='Demo',command=lambda:self.set_snapshot(demo(),'DEMO · synthetic fixture only'));self.demo.pack(side='right')
+        ttk.Button(top,text='Clear saved session',command=self.clear_saved).pack(side='right',padx=4)
         self.update=tk.BooleanVar(value=False);ttk.Checkbutton(top,text='Refresh master data',variable=self.update).pack(side='right',padx=10)
         self.status=tk.StringVar(value='Select region and read your Steam account. No profile imports.');tk.Label(root,textvariable=self.status,bg='#273a54',fg=FG,anchor='w',padx=15,pady=10).pack(fill='x')
         cachebar=tk.Frame(root,bg=PANEL,padx=12,pady=5);cachebar.pack(fill='x')
@@ -43,13 +44,41 @@ class Viewer:
         actions=tk.Frame(right,bg=PANEL);actions.pack(fill='x')
         ttk.Button(actions,text='Preview placement',command=self.preview_dialog).pack(side='left')
         ttk.Button(actions,text='Reset preview',command=self.reset_preview).pack(side='right')
-        self.details=tk.Text(right,bg=BG,fg=FG,wrap='word',font=('Segoe UI',10),padx=9,pady=9,state='disabled');self.details.pack(fill='both',expand=True,pady=8);root.after(100,self.poll)
+        self.details=tk.Text(right,bg=BG,fg=FG,wrap='word',font=('Segoe UI',10),padx=9,pady=9,state='disabled');self.details.pack(fill='both',expand=True,pady=8);root.after(100,self.poll);root.after(0,self.restore_saved)
+    def restore_saved(self):
+        try:
+            restored=load_session()
+            if restored is None:return
+            s,region,saved_at=restored
+            self.region.set(region)
+            label=saved_at.astimezone().strftime('%Y-%m-%d %H:%M:%S %Z')
+            self.set_snapshot(s,f'CACHED · {region.upper()} · {s.profile.get("name","Unknown account")} · {len(s.boards)} boards · Last pulled {label}')
+            self.cache_status.set('Offline view · cached artwork only; update artwork manually if needed')
+        except Exception:
+            self.status.set('Saved session could not be loaded. Refresh live account to rebuild it.')
+    def clear_saved(self):
+        if self.reading:return
+        if not messagebox.askyesno('Clear saved session','Delete the locally saved board snapshot? Artwork and master data will be kept.'):return
+        try:clear_session()
+        except OSError:
+            messagebox.showerror('Unable to clear','Could not remove the saved session file.');return
+        if self.offline_snapshot:
+            self.s=None;self.cid=None;self.selected=None;self.preview={};self.offline_snapshot=False
+            self.populate();self.c.delete('all');self.title.set('No account loaded');self.stats.set('')
+            self.cards.delete(*self.cards.get_children());self.info('Refresh live account to load your boards.');self.update_art_panel()
+            self.status.set('Saved session cleared. No account loaded.')
+        else:self.status.set('Saved session cleared. Current view remains until you close the app.')
     def start(self):
         if not messagebox.askokcancel('Read your account','Use the newest local Steam game login for the selected region?\nClose the game first; logging in may affect an existing session. No board changes or account transfers will be performed.'):return
-        self.read.configure(state='disabled');self.demo.configure(state='disabled');reg=self.region.get();upd=self.update.get()
+        self.reading=True;self.read.configure(state='disabled');self.demo.configure(state='disabled');reg=self.region.get();upd=self.update.get()
         def worker():
             try:
-                progress=lambda x:self.q.put(('status',x));m,stale=load_master(progress,upd);s=Snapshot(read_live(reg,progress),m);self.q.put(('result',(s,f'LIVE · {reg.upper()} · {s.profile.get("name","Unknown account")} · {len(s.boards)} boards'+(' · some master tables cached' if stale else ' · public English master data'))))
+                progress=lambda x:self.q.put(('status',x));m,stale=load_master(progress,upd)
+                data=read_live(reg,progress);s=Snapshot(data,m)
+                note=' · some master tables cached' if stale else ' · public English master data'
+                try:save_session(reg,data);note+=' · saved locally'
+                except (OSError,ValueError,TypeError):note+=' · unable to save snapshot'
+                self.q.put(('result',(s,f'LIVE · {reg.upper()} · {s.profile.get("name","Unknown account")} · {len(s.boards)} boards'+note)))
             except Exception as e:
                 self.q.put(('error',str(e) if isinstance(e,(FileNotFoundError,RuntimeError)) and len(str(e))<300 else type(e).__name__))
         threading.Thread(target=worker,daemon=True).start()
@@ -77,7 +106,7 @@ class Viewer:
                     if self.cid:
                         self.draw();self.update_art_panel()
                     continue
-                self.read.configure(state='normal');self.demo.configure(state='normal')
+                self.reading=False;self.read.configure(state='normal');self.demo.configure(state='normal')
                 if k=='result':
                     self.set_snapshot(*v)
                     # Automatically warm the cache after a live read, using the
@@ -87,7 +116,7 @@ class Viewer:
         except Empty:pass
         self.root.after(100,self.poll)
     def set_snapshot(self,s,status):
-        self.s=s;self.cid=None;self.selected=None;self.preview={};self.is_demo=status.startswith('DEMO');self.status.set(status);self.search.set('');self.populate()
+        self.s=s;self.cid=None;self.selected=None;self.preview={};self.is_demo=status.startswith('DEMO');self.offline_snapshot=status.startswith('CACHED');self.status.set(status);self.search.set('');self.populate()
         if self.ids:self.members.selection_set(0);self.choose()
         else:self.c.delete('all');self.title.set('No Holomems returned');self.stats.set('');self.cards.delete(*self.cards.get_children());self.info('No character or board data returned.')
     def populate(self):
@@ -159,7 +188,7 @@ class Viewer:
         if self.art_paths.get(card):return
         path=self.art.cached(card,asset)
         if path:self.art_paths[card]=path;return
-        if self.syncing or card in self.art_paths:return
+        if self.offline_snapshot or self.syncing or card in self.art_paths:return
         self.art_pending.add(card)
         def worker():
             try:path=self.art.get(card,asset)
