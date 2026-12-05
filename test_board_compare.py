@@ -1,0 +1,80 @@
+import unittest
+from board_compare import compare_board
+from board_checks import checked_plan, preflight, reachable, costs, level_for, decode_balances
+from board_metadata import Metadata
+from metadata_refresh import validate
+from board_import import Change
+
+CID='chr-00001'
+A='card-00012-4-cmmn-0000-00'
+B='card-00030-5-uniq-0125-00'
+def fixture():
+    meta=Metadata()
+    p={'name':'test','characters':{CID:{'selectedNodeIds':['B-002'],'connectCards':{'S-001':B}}}}
+    d={'user':{'publicUserId':'test'},'userProfile':{'exp':0},
+       'userCardList':[{'cardId':A},{'cardId':B}],
+       'userCharacterSkillTreeList':[{'characterId':CID,'releasedSkillTreeNodeGroupIds':['S-001','B-001'],
+       'connectedSkillTreeNodeGroupIds':['S-001'],'connectedSkillTreeNodeCardIds':[A]}],
+       'materials':{'item-skill_tree_card-1':100},'boardPoints':{'skill_tree_point-chr-00001':100},
+       'masterVersion':meta.data['masterVersion']}
+    return meta,p,d
+class CompareTests(unittest.TestCase):
+    def test_exact_diff(self):
+        m,p,d=fixture();v=compare_board(p,d,CID)
+        self.assertEqual(v['add'],{'B-002'});self.assertEqual(v['remove'],{'B-001'})
+        self.assertEqual(v['connectors'],[('S-001',A,B)])
+        p['characters'][CID]['connectCards']={}
+        self.assertEqual(compare_board(p,d,CID)['connectors'],[('S-001',A,'')])
+    def test_unknown_board(self):
+        m,p,d=fixture();d['userCharacterSkillTreeList']=[]
+        self.assertFalse(compare_board(p,d,CID)['exists'])
+    def test_grid(self):
+        pos={'S-001':[0,0],'B-001':[-1,0],'B-002':[-2,0]}
+        self.assertEqual(reachable(pos,{'B-002'}),{'S-001'})
+        self.assertEqual(reachable(pos,{'B-001','B-002'}),set(pos))
+    def test_validation(self):
+        m,p,d=fixture();changes,_,_=checked_plan(p,d,m,'us')
+        release=next(c for c in changes if c.kind=='release')
+        self.assertTrue(release.ready,release.issue)
+        self.assertEqual(costs(m,CID,'B-002',d)[0][1:],(20,100))
+        d['materials']['item-skill_tree_card-1']=0
+        self.assertIn('Insufficient',preflight(release,m,d,'us').issue)
+        d['materials']=None
+        self.assertIn('Balance unavailable',preflight(release,m,d,'us').issue)
+        d['userCharacterSkillTreeList'][0]['releasedSkillTreeNodeGroupIds'].append('B-002')
+        reset=Change(CID,'B-001','Unlocked','Locked',kind='reset')
+        self.assertIn('dependent',preflight(reset,m,d,'us').issue)
+        d['masterVersion']='different'
+        self.assertIn('version',preflight(release,m,d,'us').issue)
+        self.assertIn('JP',preflight(release,m,d,'jp').issue)
+    def test_level_requirement(self):
+        m,p,d=fixture()
+        self.assertEqual(level_for(m,d),1)
+        d['userProfile']['exp']=750
+        self.assertEqual(level_for(m,d),3)
+        self.assertIn('Requires player level',preflight(Change(CID,'S-002','Locked','Unlocked',kind='release'),m,
+            {**d,'userCharacterSkillTreeList':[{'characterId':CID,'releasedSkillTreeNodeGroupIds':list(m.positions(CID)),
+            'connectedSkillTreeNodeGroupIds':[],'connectedSkillTreeNodeCardIds':[]}]},'us').issue)
+    def test_metadata_and_downgrade(self):
+        import copy
+        m,p,d=fixture()
+        self.assertIn('Midnight Thrills',m.card_name(B))
+        self.assertIn('Spellbinding Party',m.card_name('card-00037-5-uniq-0124-00'))
+        self.assertEqual(validate(m.data,m.data),m.data)
+        old=copy.deepcopy(m.data);del old['cards'][B]
+        with self.assertRaises(ValueError):validate(old,m.data)
+    def test_balance_decoder(self):
+        class Schema:
+            @staticmethod
+            def field(message,name):
+                return {('UserData','user_item_list'):1,('UserData','user_skill_tree_point_list'):2,
+                    ('UserItem','item_id'):2,('UserItem','quantity'):4,('UserItem','expired_time'):3,
+                    ('UserSkillTreePoint','skill_tree_point_id'):2,('UserSkillTreePoint','quantity'):3}[(message,name)]
+        class Proto:
+            get_list=staticmethod(lambda raw,n:raw.get(n,[]))
+            decode=staticmethod(lambda raw:raw)
+            get_str=staticmethod(lambda raw,n:raw.get(n,''))
+            get_int=staticmethod(lambda raw,n:raw.get(n,0))
+        v=decode_balances({1:[{2:'cube',4:20},{2:'cube',4:3},{2:'cube',3:1,4:90}],2:[{2:'point',3:5}]},Proto,Schema)
+        self.assertEqual(v,{'materials':{'cube':23},'boardPoints':{'point':5}})
+if __name__=='__main__':unittest.main()
