@@ -1,0 +1,64 @@
+name: Windows executable
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths:
+      - '*.py'
+      - 'board_metadata.json'
+      - 'Build.bat'
+      - '.github/workflows/windows-exe.yml'
+permissions:
+  contents: read
+jobs:
+  build:
+    runs-on: windows-2022
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+          architecture: x64
+      - name: Fetch pinned upstream and install dependencies
+        shell: pwsh
+        run: |
+          $sha = '96edc3ea47120507ea5eda87dc8eb1922396b799'
+          New-Item -ItemType Directory -Force vendor | Out-Null
+          Invoke-WebRequest "https://github.com/HolodoriDB/holodori-profile-export/archive/$sha.zip" -OutFile vendor/upstream.zip
+          Expand-Archive vendor/upstream.zip vendor -Force
+          Move-Item "vendor/holodori-profile-export-$sha" vendor/holodori-profile-export
+          python -m pip install -r vendor/holodori-profile-export/requirements.txt "pyinstaller>=6.11,<7"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Offline regression tests
+        run: python -m unittest -v test_board_import test_board_metadata test_board_compare
+      - name: Package standalone GUI
+        shell: pwsh
+        run: |
+          python -m PyInstaller --noconfirm --clean --onefile --windowed --name Holoboard-Viewer --paths vendor/holodori-profile-export --add-data "board_metadata.json;." --collect-all holodori_asset_tools --collect-all curl_cffi uploader.py
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Smoke test frozen application without account access
+        shell: pwsh
+        run: |
+          $marker = Join-Path $env:RUNNER_TEMP 'holoboard-smoke.txt'
+          Remove-Item $marker -ErrorAction SilentlyContinue
+          $p = Start-Process -FilePath (Resolve-Path 'dist/Holoboard-Viewer.exe') -ArgumentList @('--self-test', ('"' + $marker + '"')) -PassThru
+          if (-not $p.WaitForExit(90000)) { Stop-Process -Id $p.Id -Force; throw 'Executable smoke test timed out' }
+          if ($p.ExitCode -ne 0 -or -not (Test-Path $marker) -or (Get-Content $marker -Raw) -ne 'OK') { throw 'Executable smoke test failed' }
+      - name: Assemble portable distribution and source
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force release | Out-Null
+          Copy-Item dist/Holoboard-Viewer.exe release/
+          Copy-Item README.md release/
+          Copy-Item vendor/holodori-profile-export/LICENSE release/UPSTREAM-LICENSE.txt
+          git archive --format=zip --output=release/Holoboard-Viewer-source.zip HEAD
+          Copy-Item vendor/upstream.zip release/profile-export-source.zip
+          python -m pip freeze | Out-File -Encoding utf8 release/build-dependencies.txt
+          (Get-FileHash release/Holoboard-Viewer.exe -Algorithm SHA256).Hash.ToLower() + '  Holoboard-Viewer.exe' | Out-File -Encoding ascii release/SHA256.txt
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Holoboard-Viewer-Windows-x64
+          path: release/
+          if-no-files-found: error
+          retention-days: 90
