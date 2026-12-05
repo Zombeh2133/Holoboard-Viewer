@@ -5,7 +5,8 @@ import tkinter as tk
 from tkinter import ttk,filedialog,messagebox
 from board_import import load_profiles,plan,live_state,confirm_single,rpc_request,verify_change,RPC_METHODS
 from board_metadata import Metadata,COLORS
-from board_compare import compare_board,draw_board
+from board_batch import apply_nodes,node_changes
+from app_update import VERSION,check as check_app_update,install as install_app_update
 from board_checks import decode_balances,checked_plan,preflight,costs,level_for
 from metadata_refresh import load_cached,refresh
 
@@ -40,8 +41,8 @@ def with_account(region,operation):
 
 class App:
     def __init__(self,root):
-        self.root=root;root.title('Holoboard JSON Uploader — node and connector test');root.geometry('1370x790');root.minsize(1000,620)
-        self.profiles=[];self.changes=[];self.validated=None;self.busy=False;self.q=queue.Queue();self.meta=Metadata(load_cached(Metadata().data));self.boards={};self.snapshot=None;self.compare_profile=None;self.compare_ids=[]
+        self.root=root;root.title('Holoboard Viewer v'+VERSION);root.geometry('1370x790');root.minsize(1000,620)
+        self.profiles=[];self.changes=[];self.validated=None;self.busy=False;self.q=queue.Queue();self.meta=Metadata(load_cached(Metadata().data));self.boards={};self.snapshot=None;self.compare_profile=None;self.cancel_batch=threading.Event();self.batch_running=False
         top=ttk.Frame(root,padding=10);top.pack(fill='x')
         self.region=tk.StringVar(value='us')
         ttk.Label(top,text='Server:').pack(side='left')
@@ -51,11 +52,16 @@ class App:
         self.validate=ttk.Button(top,text='Compare with game',command=self.compare,state='disabled');self.validate.pack(side='left',padx=5)
         self.apply=ttk.Button(top,text='Apply ONE selected change',command=self.write,state='disabled');self.apply.pack(side='left',padx=5)
         self.refresh_button=ttk.Button(top,text='Refresh metadata',command=self.refresh_metadata);self.refresh_button.pack(side='left',padx=5)
+        actions=ttk.Frame(root,padding=(10,0));actions.pack(fill='x')
+        self.apply_all=ttk.Button(actions,text='Apply all nodes',command=self.write_all,state='disabled');self.apply_all.pack(side='left',padx=5)
+        self.cancel_button=ttk.Button(actions,text='Stop batch',command=self.stop_batch,state='disabled');self.cancel_button.pack(side='left',padx=5)
+        self.update_button=ttk.Button(actions,text='Check for updates',command=self.check_updates);self.update_button.pack(side='right',padx=5)
+        ttk.Label(actions,text='v'+VERSION).pack(side='right',padx=5)
+        root.protocol('WM_DELETE_WINDOW',self.on_close)
         self.status=tk.StringVar(value='Open a holodori-node-profiles v1 JSON file. No artwork or asset downloads.')
         ttk.Label(root,textvariable=self.status,wraplength=1050,padding=10).pack(fill='x')
         self.tabs=ttk.Notebook(root);self.tabs.pack(fill='both',expand=True,padx=8,pady=4)
         changes_tab=ttk.Frame(self.tabs);self.tabs.add(changes_tab,text='Proposed changes')
-        compare_tab=ttk.Frame(self.tabs);self.tabs.add(compare_tab,text='Board comparison')
         materials_tab=ttk.Frame(self.tabs);self.tabs.add(materials_tab,text='Materials')
         columns=('character','node','effect','operation','before','after','status')
         table_frame=ttk.Frame(changes_tab);table_frame.pack(fill='both',expand=True,padx=10,pady=5)
@@ -77,68 +83,12 @@ class App:
         self.focus=tk.BooleanVar(value=False)
         ttk.Checkbutton(detail,text='Zoom into selected node',variable=self.focus,command=self.render_preview).pack(anchor='w',pady=5)
         ttk.Label(detail,text='Filled = unlocked now | hollow = locked | gold ring = selected\nSquare = connector socket; diagram uses actual grid coordinates, not game artwork.',wraplength=650).pack(anchor='w',pady=5)
-        self.build_compare(compare_tab)
         self.build_materials(materials_tab)
         self.log=tk.Text(root,height=4,state='disabled',wrap='word');self.log.pack(fill='x',padx=10,pady=5)
-        ttk.Label(root,text='One operation per confirmation. Node unlocks may spend materials; resets may affect dependent nodes. Connector removals and bulk writes are disabled.',padding=8).pack(fill='x')
+        ttk.Label(root,text='Apply all nodes affects unlocks and resets only; connectors remain individually confirmed. Each operation is verified; blocked nodes may remain.',padding=8).pack(fill='x')
         root.after(100,self.poll)
         root.after(250,self.refresh_metadata)
-    def build_compare(self,parent):
-        bar=ttk.Frame(parent,padding=6);bar.pack(fill='x')
-        ttk.Label(bar,text='Holomem:').pack(side='left')
-        self.compare_member=ttk.Combobox(bar,state='readonly',width=30)
-        self.compare_member.pack(side='left',padx=5);self.compare_member.bind('<<ComboboxSelected>>',lambda _:self.render_comparison(True))
-        self.diff_only=tk.BooleanVar(value=True)
-        ttk.Checkbutton(bar,text='Only changed nodes in table',variable=self.diff_only,command=lambda:self.render_comparison(True)).pack(side='left',padx=5)
-        self.compare_zoom=tk.BooleanVar(value=False)
-        ttk.Checkbutton(bar,text='Zoom to selected node',variable=self.compare_zoom,command=lambda:self.render_comparison(False)).pack(side='left')
-        self.compare_summary=tk.StringVar(value='Import a preset and compare with your account.')
-        ttk.Label(parent,textvariable=self.compare_summary,padding=6).pack(fill='x')
-        boards=ttk.Frame(parent);boards.pack(fill='both',expand=True)
-        boards.columnconfigure(0,weight=1);boards.columnconfigure(1,weight=1);boards.rowconfigure(0,weight=1)
-        self.diff_canvases={}
-        for i,(side,title) in enumerate((('live','Current account'),('target','Uploaded preset'))):
-            frame=ttk.LabelFrame(boards,text=title);frame.grid(row=0,column=i,sticky='nsew',padx=4)
-            cv=tk.Canvas(frame,width=440,height=280,bg='#172235',highlightthickness=0)
-            cv.pack(fill='both',expand=True);cv.bind('<Configure>',lambda _:self.render_comparison(False))
-            self.diff_canvases[side]=cv
-        legend=ttk.Frame(parent);legend.pack(fill='x',pady=3)
-        for label,color in (('Green ring: unlock','#16864e'),('Red ring: reset','#c43e49'),('Gold ring: connector change','#9e7100')):
-            tk.Label(legend,text=label,fg=color).pack(side='left',padx=8)
-        f=ttk.Frame(parent);f.pack(fill='both',expand=True);f.rowconfigure(0,weight=1);f.columnconfigure(0,weight=1)
-        self.diff_table=ttk.Treeview(f,columns=('node','effect','live','target','difference'),show='headings',height=7)
-        for col,width in zip(('node','effect','live','target','difference'),(65,250,230,230,110)):
-            self.diff_table.heading(col,text=col.title());self.diff_table.column(col,width=width,anchor='w')
-        self.diff_table.grid(row=0,column=0,sticky='nsew')
-        y=ttk.Scrollbar(f,orient='vertical',command=self.diff_table.yview);y.grid(row=0,column=1,sticky='ns')
-        self.diff_table.configure(yscrollcommand=y.set)
-        self.diff_table.bind('<<TreeviewSelect>>',lambda _:self.render_comparison(False))
-        self.diff_table.tag_configure('add',foreground='#16864e')
-        self.diff_table.tag_configure('remove',foreground='#c43e49')
-        self.diff_table.tag_configure('connector',foreground='#9e7100')
-    def render_comparison(self,rebuild=True):
-        if not hasattr(self,'diff_table'):return
-        idx=self.compare_member.current()
-        if self.snapshot is None or self.compare_profile is None or not 0<=idx<len(self.compare_ids):
-            if rebuild:self.diff_table.delete(*self.diff_table.get_children())
-            for cv in self.diff_canvases.values():cv.delete('all')
-            return
-        cid=self.compare_ids[idx]
-        state=compare_board(self.compare_profile,self.snapshot,cid)
-        self.compare_summary.set(f"{self.meta.name(cid)} | {len(state['add'])} unlocks · {len(state['remove'])} resets · {len(state['connectors'])} connector changes"+(' | Live board not returned' if not state['exists'] else ''))
-        if rebuild:
-            self.diff_table.delete(*self.diff_table.get_children())
-            changed=set(state['add'])|set(state['remove'])
-            nodes=changed if self.diff_only.get() else set(self.meta.positions(cid))|state['live_nodes']|state['target_nodes']
-            for n in sorted(nodes):
-                if n=='S-001':continue
-                kind='add' if n in state['add'] else 'remove' if n in state['remove'] else 'same'
-                self.diff_table.insert('','end',iid='node:'+n,values=(n,self.meta.effect(cid,n),'Unlocked' if n in state['live_nodes'] else 'Locked','Unlocked' if n in state['target_nodes'] else 'Locked',{'add':'Unlock','remove':'Reset','same':'Unchanged'}[kind]),tags=(kind,))
-            connectors=state['connectors'] if self.diff_only.get() else [(n,state['live_cards'].get(n,''),state['target_cards'].get(n,'')) for n in sorted(set(state['live_cards'])|set(state['target_cards']))]
-            for n,a,b in connectors:
-                self.diff_table.insert('','end',iid='socket:'+n,values=(n,'Connector',self.meta.card_name(a) if a else 'Empty',self.meta.card_name(b) if b else 'Empty','Replace' if a and b and a!=b else 'Add' if b and not a else 'Omitted' if a and not b else 'Unchanged'),tags=('connector' if a!=b else 'same',))
-        sel=self.diff_table.selection();focus=sel[0].split(':',1)[1] if sel and self.compare_zoom.get() else None
-        for side,cv in self.diff_canvases.items():draw_board(cv,self.meta.positions(cid),state,side,focus)
+        if getattr(sys,'frozen',False):root.after(700,self.startup_update_check)
     def build_materials(self,parent):
         self.material_summary=tk.StringVar(value='Compare with the game to read actual balances.')
         ttk.Label(parent,textvariable=self.material_summary,padding=8).pack(fill='x')
@@ -237,9 +187,13 @@ class App:
         change=self.selected_change()
         ok=not self.busy and self.validated is not None and change is not None and change.ready
         self.apply.configure(state='normal' if ok else 'disabled')
+        all_ok=not self.busy and self.validated is not None and any(c.ready for c in node_changes(self.changes))
+        self.apply_all.configure(state='normal' if all_ok else 'disabled')
+        self.cancel_button.configure(state='normal' if self.batch_running and not self.cancel_batch.is_set() else 'disabled')
+        self.update_button.configure(state='disabled' if self.busy else 'normal')
     def invalidate(self):
-        self.validated=None;self.changes=[];self.snapshot=None;self.compare_profile=None;self.compare_ids=[]
-        self.compare_member.configure(values=[]);self.compare_member.set('');self.compare_summary.set('Import a preset and compare with your account.');self.render_comparison();self.render_materials()
+        self.validated=None;self.changes=[];self.snapshot=None;self.compare_profile=None
+        self.render_materials()
         self.table.delete(*self.table.get_children());self.boards={};self.buttons();self.render_preview()
         if self.profiles:
             p=self.profiles[self.selection.current()]
@@ -260,7 +214,7 @@ class App:
         if not messagebox.askokcancel('Read account','Close the game first. Use the latest local Steam login in the selected region? Authentication may affect an existing session.'):return
         profile=self.profiles[self.selection.current()];region=self.region.get()
         self.validated=None;self.snapshot=None;self.compare_profile=None;self.changes=[];self.boards={}
-        self.table.delete(*self.table.get_children());self.render_comparison();self.render_materials();self.render_preview()
+        self.table.delete(*self.table.get_children());self.render_materials();self.render_preview()
         self.status.set('Reading live board state…')
         def job():
             data=with_account(region,lambda read,connect:read())
@@ -272,12 +226,9 @@ class App:
         self.task(job)
     def show(self,profile,region,data):
         uid,_,self.boards=live_state(data);self.changes,add,remove=checked_plan(profile,data,self.meta,region);self.validated=(profile,region,uid)
-        prior=self.compare_ids[self.compare_member.current()] if 0<=self.compare_member.current()<len(self.compare_ids) else None
+        self.changes=[c for c in self.changes if c.before!=c.after]
         self.snapshot=data;self.compare_profile=profile
-        self.compare_ids=sorted(profile['characters'],key=self.meta.name)
-        self.compare_member.configure(values=[self.meta.name(cid)+' ('+cid+')' for cid in self.compare_ids])
-        if self.compare_ids:self.compare_member.current(self.compare_ids.index(prior) if prior in self.compare_ids else 0)
-        self.render_comparison();self.render_materials()
+        self.render_materials()
         self.table.delete(*self.table.get_children())
         for i,c in enumerate(self.changes):
             before=self.meta.card_name(c.before) if c.kind=='connect' and c.before else c.before or 'Empty'
@@ -313,12 +264,88 @@ class App:
                 return ('write',profile,region,data,ok,collateral)
             return with_account(region,op)
         self.task(job)
+    def on_close(self):
+        if self.batch_running:
+            self.stop_batch()
+            messagebox.showinfo('Batch stopping','The current node operation must finish before closing.')
+            return
+        if self.busy:
+            messagebox.showinfo('Operation running','Close the application after the current operation finishes.')
+            return
+        self.root.destroy()
+    def stop_batch(self):
+        self.cancel_batch.set()
+        self.status.set('Stopping after the current node operation…')
+        self.buttons()
+    def write_all(self):
+        if self.busy or not self.validated or self.snapshot is None:return
+        approved=node_changes(self.changes)
+        if not any(c.ready for c in approved):return
+        p,r,uid=self.validated
+        unlocks=sum(c.kind=='release' for c in approved);resets=len(approved)-unlocks
+        if not messagebox.askyesno('Confirm all node changes',
+            f'Account {uid} ({r.upper()})\n\n{unlocks} unlocks and {resets} resets across the uploaded preset.\n'
+            'Connector changes are NOT included. Materials may be consumed. Resets may affect dependent nodes and refunds are not guaranteed.\n'
+            'The app will recheck eligibility after each operation, stop on uncertain results, and leave blocked nodes unapplied. This is not an atomic transaction.\n\nProceed with these node changes?'):
+            return
+        snapshot=self.snapshot;meta=self.meta
+        self.validated=None;self.cancel_batch.clear();self.batch_running=True
+        self.status.set('Rechecking account before batch…')
+        def job():
+            def op(read,modify):
+                return apply_nodes(p,snapshot,meta,r,uid,approved,read,modify,
+                    self.cancel_batch.is_set,
+                    lambda done,total,c:self.q.put(('progress',f'{done}/{total} verified — {c.kind} {meta.name(c.character)} {c.socket}')))
+            return ('batch',p,r,with_account(r,op))
+        self.task(job)
+    def startup_update_check(self):
+        if self.busy:self.root.after(1000,self.startup_update_check);return
+        self.check_updates(silent=True)
+    def check_updates(self,silent=False):
+        if self.busy:return
+        def job():
+            try:return ('update-check',check_app_update(),silent,'')
+            except Exception as e:return ('update-check',None,silent,str(e))
+        self.task(job)
+    def begin_update(self,update):
+        self.status.set('Downloading and verifying v'+update['version']+'…')
+        def job():
+            install_app_update(update)
+            return ('update-install',)
+        self.task(job)
     def poll(self):
         try:
             while True:
-                k,v=self.q.get_nowait();self.busy=False
+                k,v=self.q.get_nowait()
+                if k=='progress':
+                    if not self.cancel_batch.is_set():self.status.set(v)
+                    self.note(v);continue
+                self.busy=False;self.batch_running=False
                 if k=='error':
                     self.validated=None;self.status.set('Operation failed or unverified. Compare again.');self.note(v);messagebox.showerror('Operation failed',v)
+                elif v[0]=='batch':
+                    _,p,r,result=v
+                    if result.uncertain:
+                        self.validated=None;self.status.set(result.reason)
+                        self.note(f'{result.applied}/{result.total} verified. '+result.reason)
+                        messagebox.showwarning('Batch stopped',f'{result.applied}/{result.total} verified. '+result.reason)
+                    else:
+                        self.show(p,r,result.data)
+                        self.note(f'{result.applied}/{result.total} verified. '+result.reason)
+                        messagebox.showinfo('Batch result',f'{result.applied}/{result.total} verified. '+result.reason)
+                elif v[0]=='update-check':
+                    _,update,silent,error=v
+                    if error:
+                        self.note('Application update check unavailable: '+error)
+                        if not silent:messagebox.showwarning('Update check unavailable',error)
+                    elif update:
+                        if getattr(sys,'frozen',False):
+                            if messagebox.askyesno('Application update',f"Version {update['version']} is available.\n\n{update['notes']}\n\nDownload, verify and restart now?"):
+                                self.begin_update(update)
+                        else:messagebox.showinfo('Application update','New version '+update['version']+' is available. Update your source checkout.')
+                    elif not silent:messagebox.showinfo('Application update','You are on the latest version.')
+                elif v[0]=='update-install':
+                    self.root.destroy();return
                 elif v[0]=='metadata':
                     _,data,msg=v;self.meta=Metadata(data);self.note(msg)
                     was_validated=self.validated is not None
@@ -352,7 +379,7 @@ def offline_smoke_test(marker):
     try:
         app=App(root)
         assert app.meta.positions('chr-00001')
-        assert len(app.tabs.tabs())==3
+        assert len(app.tabs.tabs())==2
         assert app.meta.card_name('card-00030-5-uniq-0125-00')!='card-00030-5-uniq-0125-00'
         root.update_idletasks()
     finally:
