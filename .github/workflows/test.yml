@@ -13,5 +13,5 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: '3.12'
-      - run: python -m py_compile board_import.py board_metadata.py uploader.py test_board_import.py test_board_metadata.py board_compare.py board_checks.py metadata_refresh.py test_board_compare.py
-      - run: python -m unittest -v test_board_import test_board_metadata test_board_compare
+      - run: python -m py_compile board_import.py board_metadata.py uploader.py test_board_import.py test_board_metadata.py board_compare.py board_checks.py metadata_refresh.py test_board_compare.py board_batch.py app_update.py test_batch_update.py
+      - run: python -m unittest -v test_board_import test_board_metadata test_board_compare test_batch_update
