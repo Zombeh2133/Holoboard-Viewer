@@ -11,3 +11,8 @@ __pycache__/
 DC*
 *.log
 !board_metadata.json
+
+build/
+dist/
+*.spec
+*.exe
