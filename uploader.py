@@ -258,7 +258,9 @@ class App:
     def compare(self):
         if not messagebox.askokcancel('Read account','Close the game first. Use the latest local Steam login in the selected region? Authentication may affect an existing session.'):return
         profile=self.profiles[self.selection.current()];region=self.region.get()
-        self.validated=None;self.status.set('Reading live board state…')
+        self.validated=None;self.snapshot=None;self.compare_profile=None;self.changes=[];self.boards={}
+        self.table.delete(*self.table.get_children());self.render_comparison();self.render_materials();self.render_preview()
+        self.status.set('Reading live board state…')
         def job():
             data=with_account(region,lambda read,connect:read())
             meta=self.meta.data;msg=''
@@ -318,8 +320,10 @@ class App:
                     self.validated=None;self.status.set('Operation failed or unverified. Compare again.');self.note(v);messagebox.showerror('Operation failed',v)
                 elif v[0]=='metadata':
                     _,data,msg=v;self.meta=Metadata(data);self.note(msg)
+                    was_validated=self.validated is not None
                     if self.snapshot is not None and self.compare_profile is not None:
                         self.show(self.compare_profile,self.region.get(),self.snapshot)
+                        if not was_validated:self.validated=None
                     self.status.set(msg)
                 elif v[0]=='compare':
                     _,p,r,data,meta,msg=v;self.meta=Metadata(meta);self.show(p,r,data)
