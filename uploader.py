@@ -14,8 +14,9 @@ UPSTREAM=ROOT/'vendor'/'holodori-profile-export'
 WRITE_METHODS=set(RPC_METHODS.values())
 
 def with_account(region,operation):
-    if not UPSTREAM.is_dir():raise RuntimeError('Run Setup.bat first.')
-    sys.path.insert(0,str(UPSTREAM))
+    if not getattr(sys,'frozen',False):
+        if not UPSTREAM.is_dir():raise RuntimeError('Run Setup.bat first.')
+        if str(UPSTREAM) not in sys.path:sys.path.insert(0,str(UPSTREAM))
     from holodori_profile_export.client import GameClient
     from holodori_profile_export.sources.steam import read_credential
     from holodori_profile_export import proto,profile,schema
@@ -338,5 +339,28 @@ class App:
                 self.buttons()
         except queue.Empty:pass
         self.root.after(100,self.poll)
+def offline_smoke_test(marker):
+    # Exercise frozen imports and the real GUI without reading credentials or contacting the game.
+    if not getattr(sys,'frozen',False) and str(UPSTREAM) not in sys.path:
+        sys.path.insert(0,str(UPSTREAM))
+    from holodori_profile_export.client import GameClient
+    from holodori_profile_export.sources.steam import read_credential
+    from holodori_profile_export import proto,profile,schema
+    from holodori_asset_tools import api,catalog
+    root=tk.Tk()
+    root.withdraw()
+    try:
+        app=App(root)
+        assert app.meta.positions('chr-00001')
+        assert len(app.tabs.tabs())==3
+        assert app.meta.card_name('card-00030-5-uniq-0125-00')!='card-00030-5-uniq-0125-00'
+        root.update_idletasks()
+    finally:
+        root.destroy()
+    Path(marker).write_text('OK',encoding='utf-8')
+
 if __name__=='__main__':
-    root=tk.Tk();App(root);root.mainloop()
+    if len(sys.argv)==3 and sys.argv[1]=='--self-test':
+        offline_smoke_test(sys.argv[2])
+    else:
+        root=tk.Tk();App(root);root.mainloop()
