@@ -1,5 +1,5 @@
 """Refresh from public EN master data or an explicitly configured local checkout."""
-import json, os, re, tempfile
+import json, os, re, tempfile, sys
 from pathlib import Path
 from urllib.request import urlopen
 from collections import defaultdict
@@ -9,7 +9,8 @@ TABLES=('Character','SkillTreeNodePosition','SkillTreeNode','SkillTreeEffect',
         'Item','LangItem_Eng','PlayerLevel')
 BASE='https://raw.githubusercontent.com/HolodoriDB/holodori-db-eng-diff/main/'
 ROOT=Path(__file__).resolve().parent
-CACHE=ROOT/'master_cache'/'board_metadata.json'
+CACHE_ROOT=(Path(os.environ.get('LOCALAPPDATA') or Path.home())/'HoloboardViewer' if getattr(sys,'frozen',False) else ROOT)
+CACHE=CACHE_ROOT/'master_cache'/'board_metadata.json'
 
 def build(tables,version):
     data={'source':version,'masterVersion':version,'characters':{},'positions':{},
