@@ -88,7 +88,7 @@ def plan(profile,data):
             elif live is None:issue='No live board for character'
             elif s not in released and s not in current:issue='Socket not confirmed unlocked by live data'
             elif before!=c and any(loc!=(cid,s) for loc in used.get(c,[])):issue='Card currently equipped elsewhere; no automatic move'
-            if before!=c or issue:changes.append(Change(cid,s,before,c,issue))
+            if before!=c:changes.append(Change(cid,s,before,c,issue))
         # An omitted socket is not authorization to remove its card.
         for s,c in current.items():
             if s not in b['connectCards']:changes.append(Change(cid,s,c,'','Removal disabled in first test'))
