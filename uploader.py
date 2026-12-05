@@ -326,7 +326,9 @@ class App:
                 elif v[0]=='batch':
                     _,p,r,result=v
                     if result.uncertain:
-                        self.validated=None;self.status.set(result.reason)
+                        self.validated=None;self.snapshot=None;self.compare_profile=None;self.changes=[];self.boards={}
+                        self.table.delete(*self.table.get_children());self.render_materials();self.render_preview()
+                        self.status.set(result.reason)
                         self.note(f'{result.applied}/{result.total} verified. '+result.reason)
                         messagebox.showwarning('Batch stopped',f'{result.applied}/{result.total} verified. '+result.reason)
                     else:
