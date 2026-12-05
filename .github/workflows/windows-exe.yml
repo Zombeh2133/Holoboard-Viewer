@@ -31,7 +31,7 @@ jobs:
           python -m pip install -r vendor/holodori-profile-export/requirements.txt "pyinstaller>=6.11,<7"
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
       - name: Offline regression tests
-        run: python -m unittest -v test_board_import test_board_metadata test_board_compare
+        run: python -m unittest -v test_board_import test_board_metadata test_board_compare test_batch_update
       - name: Package standalone GUI
         shell: pwsh
         run: |
@@ -56,9 +56,42 @@ jobs:
           Copy-Item vendor/upstream.zip release/profile-export-source.zip
           python -m pip freeze | Out-File -Encoding utf8 release/build-dependencies.txt
           (Get-FileHash release/Holoboard-Viewer.exe -Algorithm SHA256).Hash.ToLower() + '  Holoboard-Viewer.exe' | Out-File -Encoding ascii release/SHA256.txt
+      - name: Generate application update manifest
+        shell: pwsh
+        run: |
+          $version = python -c "from app_update import VERSION; print(VERSION)"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $exe = Get-Item release/Holoboard-Viewer.exe
+          $manifest = @{
+            format = 'holoboard-windows-update-v1'
+            version = $version
+            file = 'Holoboard-Viewer.exe'
+            size = $exe.Length
+            sha256 = (Get-FileHash $exe.FullName -Algorithm SHA256).Hash.ToLowerInvariant()
+            notes = 'See the release notes for changes.'
+          }
+          $manifest | ConvertTo-Json | Set-Content -Encoding utf8NoBOM release/update-manifest.json
       - uses: actions/upload-artifact@v4
         with:
           name: Holoboard-Viewer-Windows-x64
           path: release/
           if-no-files-found: error
           retention-days: 90
+
+      # Publication is deliberately opt-in. The source repository remains private.
+      - name: Publish update to separate release repository
+        if: ${{ vars.PUBLISH_WINDOWS_RELEASES == 'true' }}
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ secrets.UPDATE_RELEASE_TOKEN }}
+          RELEASE_REPO: ${{ vars.UPDATE_RELEASE_REPO }}
+        run: |
+          if (-not $env:GH_TOKEN -or -not $env:RELEASE_REPO) { throw 'Configure UPDATE_RELEASE_TOKEN and UPDATE_RELEASE_REPO first' }
+          if ($env:RELEASE_REPO -eq $env:GITHUB_REPOSITORY) { throw 'Use a separate distribution repository' }
+          $version = (Get-Content release/update-manifest.json -Raw | ConvertFrom-Json).version
+          $tag = "v$version"
+          gh release view $tag --repo $env:RELEASE_REPO *> $null
+          if ($LASTEXITCODE -eq 0) { Write-Host "Release $tag already exists; bump VERSION to publish another update."; exit 0 }
+          $assets = @(Get-ChildItem release -File | ForEach-Object { $_.FullName })
+          gh release create $tag @assets --repo $env:RELEASE_REPO --title "Holoboard Viewer $tag" --notes "Portable Windows x64 build. SHA-256 manifest and corresponding source included." --latest
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
