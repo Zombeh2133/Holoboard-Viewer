@@ -108,7 +108,22 @@ def confirm_single(profile,fresh,expected_uid,change):
 
 RPC_METHODS={'connect':'rpc.api.SkillTree/ConnectNode','release':'rpc.api.SkillTree/ReleaseNode','reset':'rpc.api.SkillTree/ResetNode'}
 
+@dataclass(frozen=True)
+class ResetGroup:
+    character: str
+    nodes: tuple
+
+
 def rpc_request(change,proto):
+    if isinstance(change,ResetGroup):
+        if (not CHAR.fullmatch(change.character) or not change.nodes
+            or len(set(change.nodes))!=len(change.nodes)
+            or any(not NODE.fullmatch(n) or n=='S-001' for n in change.nodes)):
+            raise ValueError('Invalid bulk reset')
+        return RPC_METHODS['reset'],proto.message(
+            proto.string_field(1,change.character),
+            *(proto.string_field(2,n) for n in change.nodes))
+
     if not change.ready or change.kind not in RPC_METHODS:raise ValueError('Operation not eligible')
     if not CHAR.fullmatch(change.character) or not NODE.fullmatch(change.socket):raise ValueError('Invalid node or character')
     if change.kind!='connect' and change.socket=='S-001':raise ValueError('Root socket cannot be modified as a node')
