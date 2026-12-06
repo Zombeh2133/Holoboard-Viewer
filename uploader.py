@@ -132,6 +132,21 @@ class App:
         self.log.configure(state='normal')
         self.log.delete('1.0','end')
         self.log.configure(state='disabled')
+    def blocked_connector_map(self,changes):
+        """Find locked connector requirements whether present in JSON or not."""
+        missing={}
+        for change in changes:
+            if change.kind!='release' or change.ready:
+                continue
+            issue=change.issue or ''
+            socket=None
+            if issue.startswith('Unlock requires connector socket '):
+                socket=issue.split('socket ',1)[1].split(' ',1)[0]
+            elif change.socket in ('S-002','S-003','S-004') and 'in-game action' in issue:
+                socket=change.socket
+            if socket in ('S-002','S-003','S-004'):
+                missing.setdefault(change.character,set()).add(socket)
+        return {cid:tuple(sorted(nodes)) for cid,nodes in missing.items()}
     def manual_connector_message(self, missing):
         """One actionable message, grouped by Holomem and exact socket ID."""
         if not missing:return ''
@@ -339,10 +354,11 @@ class App:
         self.render_preview()
         nodes=sum(c.ready for c in self.changes)
         sockets=sum(c.ready and c.kind=='release' and c.socket.startswith('S-') for c in self.changes)
-        missing_sockets=sum(len(nodes) for nodes in missing_sockets_map.values())
-        self.status.set(f"{data.get('userProfile',{}).get('name','')} · {uid} · {region.upper()} | {add} JSON node additions, {remove} removals; {missing_sockets} missing mandatory connector socket(s) need in-game activation")
-        if missing_sockets_map:
-            self.note(self.manual_connector_message(missing_sockets_map))
+        blocked_sockets=self.blocked_connector_map(self.changes)
+        missing_sockets=sum(len(nodes) for nodes in blocked_sockets.values())
+        self.status.set(f"{data.get('userProfile',{}).get('name','')} · {uid} · {region.upper()} | {add} JSON node additions, {remove} removals; {missing_sockets} locked connector socket(s) need in-game activation")
+        if blocked_sockets:
+            self.note(self.manual_connector_message(blocked_sockets))
         else:
             self.note('Compared live nodes. No missing mandatory connector socket detected.')
         strict_rows=checked_plan(display_profile,data,self.meta,region)[0]
@@ -450,15 +466,16 @@ class App:
         # user enabled server validation for experimental single-node writes.
         approved=node_changes(checked_plan(profile,snapshot,meta,region,
                                         server_check=False)[0])
+        manual_sockets=self.blocked_connector_map(approved)
         if not any(c.ready and c.kind=='release' for c in approved) and any(c.kind=='release' for c in approved):
             issues,_=blocked_report(profile,snapshot,meta,approved)
             first=next((issue for issue in issues if 'connector socket ' in issue.lower()),'')
             messagebox.showwarning('Unlock path blocked',
                 'No connected node unlocks are eligible. Apply All will not try distant nodes or reset other sockets while those unlocks are blocked.\n\n'
                 + (first+'\n\n' if first else '')
-                + (self.manual_connector_message(auto_sockets) or
+                + (self.manual_connector_message(manual_sockets) or
                    'Buy the missing path or connector nodes manually in the game, then Compare with game.'))
-            self.note(self.manual_connector_message(auto_sockets) or
+            self.note(self.manual_connector_message(manual_sockets) or
                       'Unlock path blocked. Buy missing connector/path nodes manually, then Compare with game.')
             self.tabs.select(self.log_tab)
             return
@@ -469,11 +486,11 @@ class App:
         unlocks=sum(c.kind=='release' for c in approved)
         resets=len(approved)-unlocks
         extra_count=sum(len(nodes) for nodes in extra.values())
-        auto_socket_count=sum(len(nodes) for nodes in auto_sockets.values())
+        auto_socket_count=sum(len(nodes) for nodes in manual_sockets.values())
         socket_note=''
         if auto_socket_count:
             details=[]
-            for cid,nodes in sorted(auto_sockets.items()):
+            for cid,nodes in sorted(manual_sockets.items()):
                 for node in nodes:
                     budget=', '.join(
                         f'{need} {name} (available: {have if have is not None else "unknown"})'
@@ -532,7 +549,7 @@ class App:
                         cid:tuple(nid for nid in nodes
                                   if cid in live and
                                   nid not in live[cid][0] and nid not in live[cid][1])
-                        for cid,nodes in auto_sockets.items()}
+                        for cid,nodes in manual_sockets.items()}
                     still_missing={cid:nodes for cid,nodes in still_missing.items() if nodes}
                     if still_missing:
                         result.reason+='\n\n'+self.manual_connector_message(still_missing)
