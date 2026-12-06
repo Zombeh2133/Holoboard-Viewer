@@ -95,7 +95,7 @@ class NativeBatchTests(unittest.TestCase):
         return m,p,d
 
     def execute(self,m,p,d,*,batch_size=10,mutator=None,cancelled=lambda:False,
-                server_check=False):
+                server_check=False,stop_after_first=False):
         state=copy.deepcopy(d)
         calls=[]
         def modify(batch):
@@ -121,7 +121,8 @@ class NativeBatchTests(unittest.TestCase):
             if mutator:mutator(state)
         approved=checked_plan(p,d,m,'us',server_check=server_check)[0]
         result=apply_nodes(p,d,m,'us','test',approved,lambda:copy.deepcopy(state),
-                           modify,cancelled,server_check=server_check,batch_size=batch_size)
+                           modify,lambda:cancelled() or (stop_after_first and bool(calls)),
+                           server_check=server_check,batch_size=batch_size)
         return result,calls,state
 
     def test_native_unlock_batch(self):
@@ -151,8 +152,7 @@ class NativeBatchTests(unittest.TestCase):
         self.assertEqual(result.applied,7)
         self.assertGreaterEqual(len(calls),3)
         self.assertTrue(all(1<=len(b.nodes)<=3 for b in calls))
-        result,calls,_=self.execute(m,p,d,batch_size=2,
-                                   cancelled=lambda: len(calls)>0)
+        result,calls,_=self.execute(m,p,d,batch_size=2,stop_after_first=True)
         self.assertFalse(result.uncertain)
         self.assertEqual(len(calls),1)
         self.assertEqual(result.applied,len(calls[0].nodes))
@@ -209,7 +209,7 @@ class NativeBatchTests(unittest.TestCase):
         after['userCharacterSkillTreeList'][0]['releasedSkillTreeNodeGroupIds']+=['B-002','B-003']
         batch=NodeBatch(CID,'release',('B-002','B-003'))
         self.assertEqual(verify_batch(batch,d,after),(True,[]))
-        after['userCharacterSkillTreeList'][0]['connectedSkillTreeNodeCardIds']=['card-evil']
+        after['userCharacterSkillTreeList'][0]['connectedSkillTreeNodeCardIds'][0]='card-evil'
         self.assertFalse(verify_batch(batch,d,after)[0])
 
 class ResetAllTests(unittest.TestCase):
