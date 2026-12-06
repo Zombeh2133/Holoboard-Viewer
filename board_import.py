@@ -34,7 +34,7 @@ def load_profiles(path):
         if not isinstance(profile,dict) or not isinstance(profile.get('name'),str) or not isinstance(profile.get('characters'),dict):raise ValueError('Invalid profile')
         for cid,b in profile['characters'].items():
             if not CHAR.fullmatch(cid) or not isinstance(b,dict):raise ValueError('Invalid character: '+cid)
-            nodes=b.get('selectedNodeIds');cards=b.get('connectCards')
+            nodes=b.get('selectedNodeIds');cards=b.get('connectCards',{})
             if not isinstance(nodes,list) or any(not isinstance(n,str) or not NODE.fullmatch(n) for n in nodes) or len(set(nodes))!=len(nodes):raise ValueError('Invalid nodes: '+cid)
             if not isinstance(cards,dict) or any(s not in SOCKETS or not isinstance(c,str) or not c or len(c)>128 for s,c in cards.items()):raise ValueError('Invalid connector map: '+cid)
     return profiles
@@ -46,7 +46,7 @@ class Change:
     before:str
     after:str
     issue:str=''
-    kind:str='connect'
+    kind:str='release'
     @property
     def ready(self):return not self.issue and self.before!=self.after
 
@@ -62,42 +62,23 @@ def live_state(data):
     return uid,owned,boards
 
 def desired_nodes(board):
-    # A connector in the preset explicitly requires its socket to be unlocked.
-    return (set(board['selectedNodeIds']) | set(board['connectCards'])) - {'S-001'}
+    # Connector placements are manual. The preset's node list is the sole source of truth.
+    return set(board['selectedNodeIds']) - {'S-001'}
 
 def plan(profile,data):
     uid,owned,boards=live_state(data)
     desired=profile['characters'];changes=[];node_add=node_remove=0
-    used={}
-    for cid,(_,cards) in boards.items():
-        for s,c in cards.items():used.setdefault(c,[]).append((cid,s))
     for cid,b in desired.items():
-        live=boards.get(cid);released,current=live if live is not None else (set(),{})
-        # S-001 is the root connector in the export and need not appear in selectedNodeIds.
+        live=boards.get(cid);released,_=live if live is not None else (set(),{})
         target=desired_nodes(b)
-        existing=(released | set(current))-{'S-001'}
+        # Compare unlocked nodes only. Ignore connected cards and JSON connector maps.
+        existing=released-{'S-001'}
         additions=target-existing;removals=existing-target
         node_add+=len(additions);node_remove+=len(removals)
         for n in sorted(additions):
             changes.append(Change(cid,n,'Locked','Unlocked','No live board for character' if live is None else '',kind='release'))
         for n in sorted(removals):
-            issue='Socket has an equipped connector; reset blocked' if n in current else ''
-            changes.append(Change(cid,n,'Unlocked','Locked',issue,kind='reset'))
-        for s,c in b['connectCards'].items():
-            c=CARD_ALIASES.get(c,c)
-            before=current.get(s,'')
-            issue=''
-            if not CARD.fullmatch(c):issue='Unresolved card alias / nonstandard ID'
-            elif c not in owned:issue='Card not owned by live account'
-            elif live is None:issue='No live board for character'
-            elif s not in released and s not in current:issue='Socket not confirmed unlocked by live data'
-            elif before!=c and any(loc!=(cid,s) for loc in used.get(c,[])):
-                locations=', '.join(f'{member}/{socket}' for member,socket in used[c] if (member,socket)!=(cid,s))
-                issue='Card equipped at '+locations+'; replace it in game first'
-            if before!=c:changes.append(Change(cid,s,before,c,issue))
-        # An omitted socket is not authorization to remove its card.
-        for s,c in current.items():
-            if s not in b['connectCards']:changes.append(Change(cid,s,c,'','Occupied socket omitted; remove connector in game first'))
+            changes.append(Change(cid,n,'Unlocked','Locked',kind='reset'))
     return changes,node_add,node_remove
 
 def confirm_single(profile,fresh,expected_uid,change):
@@ -106,7 +87,7 @@ def confirm_single(profile,fresh,expected_uid,change):
     if not change.ready or change not in changes:raise ValueError('Selected change no longer matches live state; validate again')
     return change
 
-RPC_METHODS={'connect':'rpc.api.SkillTree/ConnectNode','release':'rpc.api.SkillTree/ReleaseNode','reset':'rpc.api.SkillTree/ResetNode'}
+RPC_METHODS={'release':'rpc.api.SkillTree/ReleaseNode','reset':'rpc.api.SkillTree/ResetNode'}
 
 @dataclass(frozen=True)
 class ResetGroup:
@@ -126,27 +107,27 @@ def rpc_request(change,proto):
 
     if not change.ready or change.kind not in RPC_METHODS:raise ValueError('Operation not eligible')
     if not CHAR.fullmatch(change.character) or not NODE.fullmatch(change.socket):raise ValueError('Invalid node or character')
-    if change.kind!='connect' and change.socket=='S-001':raise ValueError('Root socket cannot be modified as a node')
-    parts=[proto.string_field(1,change.character),proto.string_field(2,change.socket)]
-    if change.kind=='connect':
-        if change.socket not in SOCKETS or not CARD.fullmatch(change.after):raise ValueError('Invalid connector')
-        parts.append(proto.string_field(3,change.after))
-    return RPC_METHODS[change.kind],proto.message(*parts)
+    if change.socket=='S-001':raise ValueError('Root socket cannot be modified as a node')
+    return RPC_METHODS[change.kind],proto.message(proto.string_field(1,change.character),proto.string_field(2,change.socket))
 
 def verify_change(change,before,after):
     uid,_,old=live_state(before);new_uid,_,new=live_state(after)
     if uid!=new_uid:raise ValueError('Account changed during verification')
     if change.character not in new:raise ValueError('Board missing during verification')
     released,cards=new[change.character]
-    if change.kind=='connect':ok=cards.get(change.socket)==change.after
-    elif change.kind=='release':ok=change.socket in released
+    if change.kind=='release':ok=change.socket in released
     elif change.kind=='reset':ok=change.socket not in released
     else:raise ValueError('Unknown operation')
     expected_nodes,expected_cards=old[change.character]
     expected_nodes=set(expected_nodes);expected_cards=dict(expected_cards)
-    if change.kind=='release':expected_nodes.add(change.socket)
-    elif change.kind=='reset':expected_nodes.discard(change.socket)
-    else:expected_cards[change.socket]=change.after
+    if change.kind=='release':
+        expected_nodes.add(change.socket)
+    elif change.kind=='reset':
+        expected_nodes.discard(change.socket)
+        # ResetNode may detach the connector at this socket as a game-side effect.
+        # Never send a connector write or accept card changes at unrelated sockets.
+        if change.socket in expected_cards and change.socket not in cards:
+            del expected_cards[change.socket]
     collateral=[]
     for cid in sorted(set(old)|set(new)):
         expected=(expected_nodes,expected_cards) if cid==change.character else old.get(cid)
