@@ -304,7 +304,7 @@ class App:
         unlocks=sum(c.kind=='release' for c in approved);resets=len(approved)-unlocks
         if not messagebox.askyesno('Confirm all node changes',
             f'Account {uid} ({r.upper()})\n\n{unlocks} unlocks and {resets} resets across the uploaded preset.\n'
-            'Connector changes are NOT included. Materials may be consumed. Resets may affect dependent nodes and refunds are not guaranteed.\n'
+            'Connector changes are NOT included. Materials may be consumed. Resets may affect dependent nodes and refunds are not guaranteed.\n' +
             ('Uncertain paths will be validated by the game. Dependent changes are possible.\n' if server_check else '') +
             'The app will recheck eligibility after each operation, stop on uncertain results, and leave blocked nodes unapplied. This is not an atomic transaction.\n\nProceed with these node changes?'):
             return
