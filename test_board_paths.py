@@ -70,6 +70,23 @@ class PathTests(unittest.TestCase):
         self.assertEqual(set(extras['chr-00001']),{'B-001','B-002'})
         self.assertEqual(len(updated['characters']['chr-00001']['selectedNodeIds']),4)
 
+    def test_bridge_planner_includes_intermediate_connector_socket(self):
+        from board_import import desired_nodes
+        m,p,d=simple_case(nodes=('R-001',))
+        m.map['S-002']=(4,0)
+        m.map['R-001']=(5,0)
+        augmented,extras,unresolved=suggest_bridges(p,d,m)
+        self.assertEqual(unresolved,{})
+        self.assertIn('S-002',extras['chr-00001'])
+        self.assertIn('S-002',desired_nodes(augmented['characters']['chr-00001']))
+        # Explicit JSON connector socket is not an extra node; only its
+        # previously omitted intermediate neighbours are proposed as extras.
+        p['characters']['chr-00001']['connectCards']['S-002']='card-test'
+        augmented,extras,unresolved=suggest_bridges(p,d,m)
+        self.assertEqual(unresolved,{})
+        self.assertNotIn('S-002',extras['chr-00001'])
+        self.assertIn('S-002',desired_nodes(augmented['characters']['chr-00001']))
+
     def test_missing_metadata_is_reported_without_guessing(self):
         m,p,d=simple_case(nodes=('B-009',))
         updated,extras,errors=suggest_bridges(p,d,m)
