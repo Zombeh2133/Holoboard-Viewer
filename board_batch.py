@@ -1,7 +1,7 @@
 """Apply a confirmed set of node differences, one verified operation at a time."""
 from dataclasses import dataclass
 from board_import import live_state, verify_change
-from board_checks import checked_plan, preflight, connector_keep_nodes
+from board_checks import checked_plan, preflight
 
 def key(c):
     return (c.kind,c.character,c.socket,c.before,c.after)
@@ -66,9 +66,9 @@ def apply_nodes(profile, snapshot, meta, region, uid, approved, read, modify,
 
 
 def reset_plan(profile, data, meta, region):
-    """Plan reset for every board in the live account, independent of JSON.
+    """Target every unlocked non-root node across the live account.
 
-    Skip occupied sockets and their supporting paths, not entire members.
+    Connector occupancy never excludes a node; connector writes are manual.
     The profile argument is retained for compatibility with callers.
     """
     from board_import import ResetGroup, NODE, CHAR
@@ -86,22 +86,16 @@ def reset_plan(profile, data, meta, region):
             skipped[cid]='Live master version differs; refresh metadata first'
             continue
         positions=meta.positions(cid)
-        if not CHAR.fullmatch(cid) or any(not NODE.fullmatch(n) or n not in positions or not meta.node(cid,n) for n in targets|set(cards)):
+        if not CHAR.fullmatch(cid) or any(not NODE.fullmatch(n) or n not in positions or not meta.node(cid,n) for n in targets):
             skipped[cid]='Unknown node or board in current metadata'
             continue
-        keep=connector_keep_nodes(positions,nodes,cards)
-        protected=targets&keep
-        if protected:
-            skipped[cid]=f'{len(protected)} node(s) retained to protect equipped connectors: '+', '.join(sorted(set(cards)-{'S-001'}))
-        targets-=keep
-        if targets:
-            groups.append(ResetGroup(cid,tuple(sorted(targets))))
+        groups.append(ResetGroup(cid,tuple(sorted(targets))))
     return groups,skipped
 
 
 def reset_all_nodes(profile, snapshot, meta, region, uid, approved, read, modify,
                     cancelled=lambda:False, progress=lambda *_:None):
-    """One explicit reset list per live member; leave protected connector paths intact."""
+    """One explicit node-only reset list per live member, regardless of connectors."""
     approved=tuple(approved)
     total=sum(len(g.nodes) for g in approved)
     data=read()
@@ -120,21 +114,33 @@ def reset_all_nodes(profile, snapshot, meta, region, uid, approved, read, modify
         if cancelled():
             return BatchResult(data,applied,total,'Reset cancelled between boards.')
         old_uid,owned,boards=live_state(data)
-        expected=dict(boards)
         nodes,cards=boards[group.character]
-        expected[group.character]=(nodes-set(group.nodes),cards)
         try:
             modify(group)
             updated=read()
             new_uid,new_owned,new_boards=live_state(updated)
         except Exception:
             return BatchResult(data,applied,total,'Reset or verification failed; outcome uncertain. Compare again.',True)
-        if (new_uid!=old_uid or new_owned!=owned or new_boards!=expected
+        actual=new_boards.get(group.character)
+        if actual is None:
+            return BatchResult(updated,applied,total,'Board missing after reset; stopped. Compare again.',True)
+        actual_nodes,actual_cards=actual
+        # The game may automatically detach cards from reset sockets.
+        # Allow removals at targeted sockets only, never swaps or other board changes.
+        cards_ok=all(cards.get(s)==card for s,card in actual_cards.items()) and all(
+            s in group.nodes for s in cards if s not in actual_cards
+        )
+        expected=dict(boards)
+        expected[group.character]=(nodes-set(group.nodes),actual_cards)
+        if (new_uid!=old_uid or new_owned!=owned or not cards_ok or new_boards!=expected
             or updated.get('masterVersion')!=data.get('masterVersion')):
             return BatchResult(updated,applied,total,'Unexpected reset result; stopped. Compare again.',True)
         data=updated
         applied+=len(group.nodes)
     reason='All approved node resets verified. Original preset comparison refreshed.'
     if blocked:
-        reason+=' '+str(len(blocked))+' board(s) have retained or skipped nodes; other eligible nodes were processed.'
+        reason+=' '+str(len(blocked))+' board(s) skipped due to metadata or region checks.'
+    remaining=sum(len(cards) for _,cards in live_state(data)[2].values())
+    if remaining:
+        reason+=f' {remaining} equipped connector(s) remain; manage these manually in game.'
     return BatchResult(data,applied,total,reason)
