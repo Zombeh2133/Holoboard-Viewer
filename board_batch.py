@@ -139,7 +139,7 @@ def _safe_rpc_error(exc):
     """Expose actionable transport status without leaking tokens or payloads."""
     name=type(exc).__name__
     raw=str(exc)
-    status=re.search(r'(?:HTTP\s*|status[=: ]\s*)([1-5]\d\d)\b',raw,re.I)
+    status=re.search(r'(?:http[=: ]\s*|status[=: ]\s*)([1-5]\d\d)\b',raw,re.I)
     grpc=re.search(r'grpc(?:-status|\s+status)?[=: ]\s*(\d{1,2})\b',raw,re.I)
     details=[]
     if status:details.append('HTTP '+status.group(1))
