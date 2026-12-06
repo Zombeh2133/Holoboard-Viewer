@@ -2,6 +2,7 @@
 from dataclasses import dataclass
 from board_import import live_state, verify_change
 from board_checks import checked_plan, preflight
+from board_paths import blocked_report
 
 def key(c):
     return (c.kind,c.character,c.socket,c.before,c.after)
@@ -37,8 +38,24 @@ def apply_nodes(profile, snapshot, meta, region, uid, approved, read, modify,
             return BatchResult(data,applied,total,'Node differences changed unexpectedly; compare again.',True)
         ready=[c for c in actual.values() if c.ready]
         if not ready:
-            reasons=sorted({c.issue for c in actual.values() if c.issue})
-            return BatchResult(data,applied,total,'Finished eligible changes. '+str(len(pending))+' node(s) skipped: '+'; '.join(reasons))
+            lines,counts=blocked_report(profile,data,meta,actual.values())
+            summary=[]
+            if counts['missing_path']:
+                summary.append(f"{counts['missing_path']} have possible missing path nodes in JSON")
+            if counts['waiting_or_uncertain']:
+                summary.append(f"{counts['waiting_or_uncertain']} have uncertain local paths")
+            if counts['other']:
+                summary.append(f"{counts['other']} have level, resource or other blockers")
+            reason=f"Finished eligible changes. {len(pending)} node(s) remaining."
+            if summary:
+                reason+=' '+('; '.join(summary))+'.'
+            if counts['missing_path']:
+                reason+=' Enable Add missing path nodes for an explicitly confirmed bridge plan.'
+            elif counts['waiting_or_uncertain'] and not server_check:
+                reason+=' Optional game path validation may help.'
+            if lines:
+                reason+=' Example: '+lines[0]
+            return BatchResult(data,applied,total,reason)
         # Prefer eligible unlocks; resets can make points available when unlocks are blocked.
         strict=[c for c in ready if preflight(c,meta,data,region).ready]
         # Prefer locally proven paths; only ask the game about uncertain paths after those are exhausted.
