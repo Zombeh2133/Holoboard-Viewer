@@ -407,7 +407,9 @@ class MissingConnectorPathTests(unittest.TestCase):
                 board['connectedSkillTreeNodeCardIds'].append('card-example')
             augmented,auto=suggest_required_socket_unlocks(p,state,m)
             self.assertEqual(auto,{})
-            self.assertEqual(augmented,p)
+            self.assertIn('S-004',augmented['characters'][luna]['selectedNodeIds'])
+            self.assertEqual(p['characters'][luna]['selectedNodeIds'],
+                             ['Y-%03d'%n for n in range(1,10)])
 
     def test_manual_socket_activation_then_compare_unblocks_dependent_node(self):
         from board_paths import suggest_required_socket_unlocks
@@ -423,7 +425,10 @@ class MissingConnectorPathTests(unittest.TestCase):
         # the user's next Compare with game sees it in the released list.
         refreshed=copy.deepcopy(d)
         refreshed['userCharacterSkillTreeList'][0]['releasedSkillTreeNodeGroupIds'].append('S-004')
-        changes=checked_plan(p,refreshed,m,'us')[0]
+        session,missing=suggest_required_socket_unlocks(p,refreshed,m)
+        self.assertEqual(missing,{})
+        self.assertIn('S-004',session['characters'][luna]['selectedNodeIds'])
+        changes=checked_plan(session,refreshed,m,'us')[0]
         self.assertEqual([(x.socket,x.kind) for x in changes],
                          [('Y-009','release')])
         self.assertTrue(changes[0].ready)
@@ -432,7 +437,7 @@ class MissingConnectorPathTests(unittest.TestCase):
         def modify(batch):
             sent.append(batch)
             state['userCharacterSkillTreeList'][0]['releasedSkillTreeNodeGroupIds'].extend(batch.nodes)
-        result=apply_nodes(p,refreshed,m,'us','test',changes,
+        result=apply_nodes(session,refreshed,m,'us','test',changes,
                            lambda:copy.deepcopy(state),modify,
                            batch_size=10,auto_routes=True)
         self.assertFalse(result.uncertain,result.reason)
