@@ -162,7 +162,17 @@ def blocked_report(profile,data,meta,changes):
         if change.ready:
             continue
         reason=change.issue or 'Unavailable'
-        if change.kind=='release' and reason=='Unlock requires a connected neighboring node':
+        if change.kind=='release' and reason.startswith('Unlock requires connector socket '):
+            socket=reason.split('socket ',1)[1].split(' ',1)[0]
+            selected=desired_nodes(profile['characters'][change.character])
+            if socket not in selected:
+                reason=(f'Missing required connector socket {socket} from JSON; '
+                        'enable Add missing path nodes, review extras, and apply again')
+                missing+=1
+            else:
+                reason=f'Waiting for connector socket {socket} to unlock first'
+                waiting+=1
+        elif change.kind=='release' and reason=='Unlock requires a connected neighboring node':
             reason=describe_path_gap(profile,data,meta,change.character,change.socket)
             if reason.startswith('Possible path nodes'):
                 missing+=1
