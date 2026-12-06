@@ -304,8 +304,10 @@ class App:
         self.render_preview()
         nodes=sum(c.ready for c in self.changes)
         sockets=sum(c.ready and c.kind=='release' and c.socket.startswith('S-') for c in self.changes)
-        self.status.set(f"{data.get('userProfile',{}).get('name','')} · {uid} · {region.upper()} | {add} node additions (including {sockets} eligible connector sockets), {remove} node removals ({nodes} eligible node operations)")
-        self.note('Compared live nodes, including connector sockets required by JSON. Cards are never installed or removed.')
+        _,automatic=suggest_required_socket_unlocks(profile,data,self.meta)
+        missing_sockets=sum(len(nodes) for nodes in automatic.values())
+        self.status.set(f"{data.get('userProfile',{}).get('name','')} · {uid} · {region.upper()} | {add} JSON node additions, {remove} removals; {missing_sockets} additional mandatory connector socket(s) will be offered for Apply All")
+        self.note('Compared live nodes. Mandatory unlisted connector sockets are offered in the Apply All confirmation; no card placement is performed.')
         strict_rows=checked_plan(profile,data,self.meta,region)[0]
         blockers,totals=blocked_report(profile,data,self.meta,strict_rows)
         if totals['missing_path']:
