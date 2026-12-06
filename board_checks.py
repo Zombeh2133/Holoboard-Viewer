@@ -116,6 +116,11 @@ def preflight(change,meta,data,region,*,server_check=False):
                         issue='Balance unavailable: '+name;break
                     if available<needed:
                         issue=f'Insufficient {name}: {available}/{needed}';break
+            if not issue:
+                from board_paths import required_locked_socket
+                socket=required_locked_socket(data,meta,cid,nid)
+                if socket:
+                    issue=f'Unlock requires connector socket {socket} first'
             if not issue and not server_check and nid not in reachable(pos,active|{nid}):
                 issue='Unlock requires a connected neighboring node'
     return replace(change,issue=issue) if issue else change

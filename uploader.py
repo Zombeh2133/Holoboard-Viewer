@@ -306,6 +306,12 @@ class App:
         sockets=sum(c.ready and c.kind=='release' and c.socket.startswith('S-') for c in self.changes)
         self.status.set(f"{data.get('userProfile',{}).get('name','')} · {uid} · {region.upper()} | {add} node additions (including {sockets} eligible connector sockets), {remove} node removals ({nodes} eligible node operations)")
         self.note('Compared live nodes, including connector sockets required by JSON. Cards are never installed or removed.')
+        strict_rows=checked_plan(profile,data,self.meta,region)[0]
+        blockers,totals=blocked_report(profile,data,self.meta,strict_rows)
+        if totals['missing_path']:
+            examples=[line for line in blockers if 'Missing required connector socket' in line]
+            if examples:
+                self.note('Missing connector prerequisite: '+examples[0])
     def write(self):
         sel=self.table.selection()
         if not sel or not self.validated:return
@@ -399,11 +405,21 @@ class App:
         unresolved={}
         if self.bridge_mode.get():
             profile,extra,unresolved=suggest_bridges(original,snapshot,meta)
+        # Apply All intentionally uses strict local connectivity even if the
+        # user enabled server validation for experimental single-node writes.
         approved=node_changes(checked_plan(profile,snapshot,meta,region,
-                                        server_check=server_check)[0])
+                                        server_check=False)[0])
+        if not any(c.ready and c.kind=='release' for c in approved) and any(c.kind=='release' for c in approved):
+            issues,_=blocked_report(profile,snapshot,meta,approved)
+            first=next((issue for issue in issues if 'connector socket ' in issue.lower()),'')
+            messagebox.showwarning('Unlock path blocked',
+                'No connected node unlocks are eligible. Apply All will not try distant nodes or reset other sockets while those unlocks are blocked.\n\n'
+                + (first+'\n\n' if first else '')
+                + 'Enable Add missing path nodes, inspect the extra connector/path nodes in the confirmation, and apply again. Otherwise use Copy blocked node report. The game-validation override does not bypass this safety rule in Apply All.')
+            return
         if not any(c.ready for c in approved):
             messagebox.showinfo('No eligible nodes',
-                'No node unlocks or resets are currently eligible. Copy the blocked node report to inspect inferred missing paths, levels or materials. You can optionally enable Add missing path nodes (extra unlocks) or Let game validate uncertain paths.')
+                'No locally connected node changes are eligible. Use Copy blocked node report to inspect missing paths, levels, materials and connector sockets.')
             return
         unlocks=sum(c.kind=='release' for c in approved)
         resets=len(approved)-unlocks
@@ -426,7 +442,7 @@ class App:
             +additions+unresolved_note+
             'Only node writes are sent. Connectors are always manual; resetting occupied sockets may detach them automatically.\n'
             'Board coordinates are an estimate, and the game can reject an inferred path. Materials may be consumed. Refunds are not guaranteed.\n'
-            + ('Uncertain paths will be checked by the game.\n' if server_check else '')
+            + ('Let game validate uncertain paths applies to individual node tests only; Apply All still requires locally connected paths.\n' if server_check else '')
             + (('CONNECTED ROUTE BATCHES: Group up to '+str(batch_size)+' already-approved nodes in root-to-target order and send the complete node list in a ReleaseNode request. The game UI may calculate a cheap route, but the RPC is NOT assumed to auto-purchase unlisted nodes. No extra nodes outside this approved plan are purchased deliberately.\n')
                if auto_routes else
                (f'Apply All groups up to {batch_size} locally eligible nodes per ReleaseNode/ResetNode RPC, with safe connectivity ordering.\n'))

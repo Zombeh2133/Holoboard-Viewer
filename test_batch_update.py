@@ -167,13 +167,14 @@ class NativeBatchTests(unittest.TestCase):
         self.assertEqual(calls,[NodeBatch(CID,'release',('B-002',))])
         self.assertIn('Insufficient',result.reason)
 
-    def test_uncertain_path_never_grouped(self):
+    def test_uncertain_paths_never_sent_during_apply_all(self):
         m,p,d=self.setup_case()
         p['characters'][CID]['selectedNodeIds']=['B-001','B-005','B-006']
         result,calls,_=self.execute(m,p,d,server_check=True)
         self.assertFalse(result.uncertain,result.reason)
-        self.assertEqual(len(calls),2)
-        self.assertTrue(all(len(group.nodes)==1 for group in calls))
+        self.assertEqual(calls,[])
+        self.assertEqual(result.applied,0)
+        self.assertIn('disconnected unlocks',result.reason)
 
     def test_failed_batch_stops_without_auto_retry(self):
         m,p,d=self.setup_case()
@@ -317,6 +318,96 @@ class ConnectedRouteBatchTests(unittest.TestCase):
         self.assertEqual(len(calls),1)
         self.assertIn('Unexpected live board',result.reason)
 
+
+
+class MissingConnectorPathTests(unittest.TestCase):
+    def luna_case(self):
+        from board_metadata import Metadata
+        m=Metadata()
+        luna='chr-00028'
+        path=['Y-%03d'%n for n in range(1,9)]
+        p={'name':'luna-path','characters':{
+            luna:{'selectedNodeIds':path+['Y-009'],'connectCards':{}}}}
+        d={'user':{'publicUserId':'test'},'userProfile':{'exp':10**10},
+            'userCardList':[],
+            'userCharacterSkillTreeList':[{
+                'characterId':luna,'releasedSkillTreeNodeGroupIds':['S-001']+path,
+                'connectedSkillTreeNodeGroupIds':[],
+                'connectedSkillTreeNodeCardIds':[]}],
+            'materials':{k:100000 for k in m.data['items']},
+            'boardPoints':{m.data['pointIds'][luna]:1000},
+            'masterVersion':m.data['masterVersion']}
+        return m,p,d,luna
+
+    def test_missing_luna_s004_hard_blocks_y009_even_with_override(self):
+        from board_paths import required_locked_socket,blocked_report
+        from board_checks import preflight
+        m,p,d,luna=self.luna_case()
+        self.assertEqual(required_locked_socket(d,m,luna,'Y-009'),'S-004')
+        target=Change(luna,'Y-009','Locked','Unlocked',kind='release')
+        issue=preflight(target,m,d,'us',server_check=True).issue
+        self.assertIn('connector socket S-004',issue)
+        rows,count=blocked_report(p,d,m,[preflight(target,m,d,'us')])
+        self.assertEqual(count['missing_path'],1)
+        self.assertIn('S-004',rows[0])
+        self.assertIn('Add missing path nodes',rows[0])
+
+    def test_batch_does_not_send_disconnected_y009_even_if_server_check_enabled(self):
+        from board_checks import checked_plan
+        m,p,d,luna=self.luna_case()
+        approved=checked_plan(p,d,m,'us',server_check=True)[0]
+        self.assertEqual(len(approved),1)
+        writes=[]
+        result=apply_nodes(p,d,m,'us','test',approved,lambda:copy.deepcopy(d),
+                           lambda batch:writes.append(batch),
+                           server_check=True,batch_size=10,auto_routes=True)
+        self.assertFalse(result.uncertain,result.reason)
+        self.assertEqual(result.applied,0)
+        self.assertEqual(writes,[])
+        self.assertIn('connector socket S-004',result.reason)
+
+    def test_bridge_preview_includes_s004_and_unlocks_it_first(self):
+        from board_paths import suggest_bridges
+        from board_checks import checked_plan
+        m,p,d,luna=self.luna_case()
+        original=copy.deepcopy(p)
+        augmented,extra,unresolved=suggest_bridges(p,d,m)
+        self.assertEqual(unresolved,{})
+        self.assertIn('S-004',extra[luna])
+        self.assertEqual(p,original)
+        state=copy.deepcopy(d)
+        writes=[]
+        def modify(batch):
+            writes.append(batch)
+            board=state['userCharacterSkillTreeList'][0]
+            for node in batch.nodes:
+                board['releasedSkillTreeNodeGroupIds'].append(node)
+        approved=checked_plan(augmented,d,m,'us')[0]
+        result=apply_nodes(augmented,d,m,'us','test',approved,
+                           lambda:copy.deepcopy(state),modify,batch_size=5)
+        self.assertFalse(result.uncertain,result.reason)
+        self.assertEqual(result.applied,2)
+        self.assertEqual([n for batch in writes for n in batch.nodes],
+                         ['S-004','Y-009'])
+
+    def test_blocked_luna_prevents_other_member_resets(self):
+        from board_checks import checked_plan
+        m,p,d,luna=self.luna_case()
+        other='chr-00001'
+        p['characters'][other]={'selectedNodeIds':[], 'connectCards':{}}
+        d['userCharacterSkillTreeList'].append({
+            'characterId':other,
+            'releasedSkillTreeNodeGroupIds':['S-001','B-001'],
+            'connectedSkillTreeNodeGroupIds':[],
+            'connectedSkillTreeNodeCardIds':[]})
+        approved=checked_plan(p,d,m,'us',server_check=True)[0]
+        self.assertTrue(any(x.kind=='reset' for x in approved))
+        writes=[]
+        result=apply_nodes(p,d,m,'us','test',approved,lambda:copy.deepcopy(d),
+                           lambda batch:writes.append(batch),server_check=True)
+        self.assertFalse(result.uncertain,result.reason)
+        self.assertEqual(writes,[])
+        self.assertIn('did not send disconnected unlocks',result.reason)
 
 class ResetAllTests(unittest.TestCase):
     def setup_case(self):

@@ -168,12 +168,22 @@ def apply_nodes(profile, snapshot, meta, region, uid, approved, read, modify,
     while pending:
         if cancelled():
             return BatchResult(data,applied,total,'Cancelled between verified batches.')
-        changes,_,_=checked_plan(profile,data,meta,region,server_check=server_check)
+        # Apply All must not guess disconnected prerequisites. The optional
+        # game-validation override remains useful for explicitly confirmed
+        # single-node tests, but batches only send locally connected nodes.
+        # This prevents gRPC INVALID_ARGUMENT on isolated outer branches
+        # (e.g. Luna Y-009 before connector S-004).
+        changes,_,_=checked_plan(profile,data,meta,region,server_check=False)
         actual={key(c):c for c in node_changes(changes)}
         if set(actual)!=pending:
             return BatchResult(data,applied,total,
                 'Node differences changed unexpectedly; compare again.',True)
         ready=[c for c in actual.values() if c.ready]
+        outstanding_unlocks=any(c.kind=='release' for c in actual.values())
+        if outstanding_unlocks:
+            # Do not reset unrelated connectors while still trying to
+            # establish a path needed by unfinished node unlocks.
+            ready=[c for c in ready if c.kind=='release']
         if not ready:
             lines,counts=blocked_report(profile,data,meta,actual.values())
             summary=[]
@@ -184,6 +194,8 @@ def apply_nodes(profile, snapshot, meta, region, uid, approved, read, modify,
             if counts['other']:
                 summary.append(f"{counts['other']} have level, resource or other blockers")
             reason=f"Finished eligible changes. {len(pending)} node(s) remaining."
+            if outstanding_unlocks:
+                reason+=' Apply All did not send disconnected unlocks or unrelated resets.'
             if summary:
                 reason+=' '+('; '.join(summary))+'.'
             if counts['missing_path']:
@@ -210,8 +222,11 @@ def apply_nodes(profile, snapshot, meta, region, uid, approved, read, modify,
         try:
             modify(batch)
         except Exception as exc:
+            details=_safe_rpc_error(exc)
+            note=(' INVALID_ARGUMENT: the node list or a prerequisite may be invalid.'
+                  if 'gRPC 3' in details else '')
             return BatchResult(data,applied,total,
-                f'RPC write failed for {target}. {_safe_rpc_error(exc)}. '
+                f'RPC write failed for {target}. {details}.{note} '
                 'No result was verified. The server might have applied changes; '
                 'Compare with game before trying again. No automatic retry.',True)
         try:
