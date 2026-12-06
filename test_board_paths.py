@@ -119,12 +119,13 @@ class PathTests(unittest.TestCase):
         def modify(change):
             calls.append(change)
             nodes=state['userCharacterSkillTreeList'][0]['releasedSkillTreeNodeGroupIds']
-            if change.kind=='release':nodes.append(change.socket)
-            else:nodes.remove(change.socket)
+            for node in change.nodes:
+                if change.kind=='release':nodes.append(node)
+                else:nodes.remove(node)
         approved=checked_plan(augmented,d,m,'us')[0]
-        result=apply_nodes(augmented,d,m,'us','test',approved,lambda:copy.deepcopy(state),modify)
+        result=apply_nodes(augmented,d,m,'us','test',approved,lambda:copy.deepcopy(state),modify,batch_size=1)
         self.assertFalse(result.uncertain,result.reason)
-        self.assertEqual([x.socket for x in calls],['B-002','B-003'])
+        self.assertEqual([n for group in calls for n in group.nodes],['B-002','B-003'])
         self.assertEqual(result.applied,2)
         self.assertEqual(set(state['userCharacterSkillTreeList'][0]['releasedSkillTreeNodeGroupIds']),
                          {'S-001','B-001','B-002','B-003'})

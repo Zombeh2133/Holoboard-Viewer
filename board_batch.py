@@ -1,6 +1,7 @@
 """Apply a confirmed set of node differences, one verified operation at a time."""
 from dataclasses import dataclass
-from board_import import live_state, verify_change
+from copy import deepcopy
+from board_import import live_state, NodeBatch, MAX_NODE_BATCH, verify_batch
 from board_checks import checked_plan, preflight
 from board_paths import blocked_report
 
@@ -18,9 +19,79 @@ class BatchResult:
     reason: str
     uncertain: bool=False
 
+def _apply_order(change,meta):
+    """Stable root-out unlock and leaf-in reset preference."""
+    x,y=meta.positions(change.character)[change.socket]
+    distance=abs(x)+abs(y)
+    return (change.kind!='release',change.character,
+            distance if change.kind=='release' else -distance,change.socket)
+
+
+def _simulate_change(data,change,meta):
+    """Conservative local planning only; no RPC and no inferred refunds.
+
+    Keep node prerequisites and cumulative material/point budgets consistent
+    while constructing a batch. Read fresh server state after each real batch.
+    """
+    board=next(b for b in data['userCharacterSkillTreeList']
+               if b['characterId']==change.character)
+    nodes=board['releasedSkillTreeNodeGroupIds']
+    if change.kind=='release':
+        nodes.append(change.socket)
+        row=meta.node(change.character,change.socket)
+        materials=data.get('materials')
+        if materials is not None:
+            for item,qty in row[4]:
+                materials[item]=materials.get(item,0)-int(qty)
+        points=data.get('boardPoints')
+        pid=meta.data.get('pointIds',{}).get(change.character)
+        if points is not None and pid and row[3]:
+            points[pid]=points.get(pid,0)-int(row[3])
+    else:
+        board['releasedSkillTreeNodeGroupIds']=[n for n in nodes if n!=change.socket]
+        sockets=board['connectedSkillTreeNodeGroupIds']
+        if change.socket in sockets:
+            index=sockets.index(change.socket)
+            sockets.pop(index)
+            board['connectedSkillTreeNodeCardIds'].pop(index)
+
+
+def _make_batch(profile,data,meta,region,pending,candidates,batch_size):
+    """Create one same-member, same-RPC batch with sequentially safe paths.
+
+    Game validation of uncertain paths stays one node at a time; speculative
+    geometry is never used to justify adding another node to that request.
+    """
+    first=min(candidates,key=lambda c:_apply_order(c,meta))
+    selected=[first]
+    strict_first=preflight(first,meta,data,region).ready
+    if batch_size==1 or not strict_first:
+        return selected
+    hypothetical=deepcopy(data)
+    _simulate_change(hypothetical,first,meta)
+    while len(selected)<batch_size:
+        changes,_,_=checked_plan(profile,hypothetical,meta,region)
+        possible=[c for c in node_changes(changes)
+                  if c.ready and c.character==first.character
+                  and c.kind==first.kind and key(c) in pending]
+        if not possible:
+            break
+        nxt=min(possible,key=lambda c:_apply_order(c,meta))
+        selected.append(nxt)
+        _simulate_change(hypothetical,nxt,meta)
+    return selected
+
+
 def apply_nodes(profile, snapshot, meta, region, uid, approved, read, modify,
-                cancelled=lambda:False, progress=lambda *_:None, *, server_check=False):
-    """No connector writes, no retries, no unconfirmed operations."""
+                cancelled=lambda:False, progress=lambda *_:None, *,
+                server_check=False, batch_size=10):
+    """Use bounded native repeated-node RPCs, verified once per batch.
+
+    Never retries an uncertain write. Single node writes remain available via
+    batch_size=1. Each batch contains one member and one operation kind.
+    """
+    if type(batch_size) is not int or not 1<=batch_size<=MAX_NODE_BATCH:
+        raise ValueError(f'Batch size must be between 1 and {MAX_NODE_BATCH}')
     pending={key(c) for c in node_changes(approved)}
     total=len(pending)
     data=read()
@@ -31,7 +102,7 @@ def apply_nodes(profile, snapshot, meta, region, uid, approved, read, modify,
     applied=0
     while pending:
         if cancelled():
-            return BatchResult(data,applied,total,'Cancelled between operations.')
+            return BatchResult(data,applied,total,'Cancelled between batches.')
         changes,_,_=checked_plan(profile,data,meta,region,server_check=server_check)
         actual={key(c):c for c in node_changes(changes)}
         if set(actual)!=pending:
@@ -56,31 +127,32 @@ def apply_nodes(profile, snapshot, meta, region, uid, approved, read, modify,
             if lines:
                 reason+=' Example: '+lines[0]
             return BatchResult(data,applied,total,reason)
-        # Prefer eligible unlocks; resets can make points available when unlocks are blocked.
-        strict=[c for c in ready if preflight(c,meta,data,region).ready]
-        # Prefer locally proven paths; only ask the game about uncertain paths after those are exhausted.
-        candidates=strict or ready
-        def order(v):
-            x,y=meta.positions(v.character)[v.socket]
-            distance=abs(x)+abs(y)
-            return (v.kind!='release',v.character,distance if v.kind=='release' else -distance,v.socket)
-        c=min(candidates,key=order)
-        progress(applied,total,c)
-        if cancelled():
-            return BatchResult(data,applied,total,'Cancelled between operations.')
-        try:
-            modify(c)
-            updated=read()
-            ok,collateral=verify_change(c,data,updated)
-        except Exception:
-            return BatchResult(data,applied,total,'Write or verification failed; outcome uncertain. Compare again.',True)
-        if not ok or collateral or updated.get('masterVersion')!=data.get('masterVersion'):
-            return BatchResult(updated,applied,total,'Unexpected server result or master change; stopped. Compare again.',True)
-        data=updated
-        pending.remove(key(c))
-        applied+=1
-    return BatchResult(data,applied,total,'All confirmed node changes verified.')
 
+        # Prefer locally proven candidates. When only uncertain paths remain,
+        # send one per RPC for the game to validate.
+        strict=[c for c in ready if preflight(c,meta,data,region).ready]
+        candidates=strict or ready
+        selected=_make_batch(profile,data,meta,region,pending,candidates,batch_size)
+        batch=NodeBatch(selected[0].character,selected[0].kind,
+                        tuple(c.socket for c in selected))
+        progress(applied,total,batch)
+        if cancelled():
+            return BatchResult(data,applied,total,'Cancelled between batches.')
+        try:
+            modify(batch)
+            updated=read()
+            ok,collateral=verify_batch(batch,data,updated)
+        except Exception:
+            return BatchResult(data,applied,total,
+                f'Batch of {len(batch.nodes)} {batch.kind} node(s) failed or verification was unavailable; outcome uncertain. Compare again. No automatic retry.',True)
+        if not ok or collateral or updated.get('masterVersion')!=data.get('masterVersion'):
+            return BatchResult(updated,applied,total,
+                f'Batch of {len(batch.nodes)} {batch.kind} node(s) had an unexpected server result; stopped. Compare again. No automatic retry.',True)
+        data=updated
+        for change in selected:
+            pending.remove(key(change))
+        applied+=len(selected)
+    return BatchResult(data,applied,total,'All confirmed node changes verified in bounded RPC batches.')
 
 def reset_plan(profile, data, meta, region):
     """Target unlocked nodes and occupied non-root socket IDs account-wide.

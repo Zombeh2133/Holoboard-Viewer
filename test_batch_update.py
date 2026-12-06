@@ -5,7 +5,7 @@ import tempfile
 import unittest
 from pathlib import Path
 from unittest.mock import patch
-from board_import import Change, plan, ResetGroup, rpc_request
+from board_import import Change, NodeBatch, verify_batch, plan, ResetGroup, rpc_request
 from board_checks import checked_plan
 from board_batch import apply_nodes, reset_plan, reset_all_nodes
 from app_update import parse_manifest,download
@@ -26,16 +26,17 @@ class BatchTests(unittest.TestCase):
         def modify(c):
             calls.append(c)
             nodes=state['userCharacterSkillTreeList'][0]['releasedSkillTreeNodeGroupIds']
-            if c.kind=='release':nodes.append(c.socket)
-            else:nodes.remove(c.socket)
+            for node in c.nodes:
+                if c.kind=='release':nodes.append(node)
+                else:nodes.remove(node)
             if mutator:mutator(state)
         approved=checked_plan(p,d,m,'us')[0]
-        result=apply_nodes(p,d,m,'us','test',approved,lambda:copy.deepcopy(state),modify,cancelled)
+        result=apply_nodes(p,d,m,'us','test',approved,lambda:copy.deepcopy(state),modify,cancelled,batch_size=1)
         return result,calls
     def test_unlock_chain(self):
         m,p,d=self.setup_case()
         result,calls=self.run_batch(m,p,d)
-        self.assertEqual([c.socket for c in calls],['B-002','B-003'])
+        self.assertEqual([n for c in calls for n in c.nodes],['B-002','B-003'])
         self.assertEqual(result.applied,2)
         self.assertFalse(result.uncertain)
     def test_reset_chain(self):
@@ -43,7 +44,7 @@ class BatchTests(unittest.TestCase):
         d['userCharacterSkillTreeList'][0]['releasedSkillTreeNodeGroupIds']+=['B-002','B-003']
         p['characters'][CID]['selectedNodeIds']=['B-001']
         result,calls=self.run_batch(m,p,d)
-        self.assertEqual([c.socket for c in calls],['B-003','B-002'])
+        self.assertEqual([n for c in calls for n in c.nodes],['B-003','B-002'])
         self.assertEqual(result.applied,2)
     def test_stop_collateral(self):
         m,p,d=self.setup_case()
@@ -84,6 +85,133 @@ class BatchTests(unittest.TestCase):
         result,calls=self.run_batch(m,p,d)
         self.assertFalse(result.uncertain);self.assertEqual(calls,[])
         self.assertIn('Insufficient',result.reason)
+
+class NativeBatchTests(unittest.TestCase):
+    def setup_case(self):
+        m,p,d=fixture()
+        p['characters'][CID]['selectedNodeIds']=['B-001','B-002','B-003']
+        d['materials']={k:100000 for k in m.data['items']}
+        d['boardPoints']={m.data['pointIds'][CID]:1000}
+        d['userProfile']['exp']=max(x[1] for x in m.data['levels'])
+        return m,p,d
+
+    def execute(self,m,p,d,*,batch_size=10,mutator=None,cancelled=lambda:False,
+                server_check=False,stop_after_first=False):
+        state=copy.deepcopy(d)
+        calls=[]
+        def modify(batch):
+            calls.append(batch)
+            board=next(b for b in state['userCharacterSkillTreeList']
+                       if b['characterId']==batch.character)
+            for node in batch.nodes:
+                if batch.kind=='release':
+                    board['releasedSkillTreeNodeGroupIds'].append(node)
+                    row=m.node(batch.character,node)
+                    if state.get('materials') is not None:
+                        for item,qty in row[4]:
+                            state['materials'][item]-=int(qty)
+                    if state.get('boardPoints') is not None and row[3]:
+                        pid=m.data['pointIds'][batch.character]
+                        state['boardPoints'][pid]-=int(row[3])
+                else:
+                    board['releasedSkillTreeNodeGroupIds'].remove(node)
+                    if node in board['connectedSkillTreeNodeGroupIds']:
+                        index=board['connectedSkillTreeNodeGroupIds'].index(node)
+                        board['connectedSkillTreeNodeGroupIds'].pop(index)
+                        board['connectedSkillTreeNodeCardIds'].pop(index)
+            if mutator:mutator(state)
+        approved=checked_plan(p,d,m,'us',server_check=server_check)[0]
+        result=apply_nodes(p,d,m,'us','test',approved,lambda:copy.deepcopy(state),
+                           modify,lambda:cancelled() or (stop_after_first and bool(calls)),
+                           server_check=server_check,batch_size=batch_size)
+        return result,calls,state
+
+    def test_native_unlock_batch(self):
+        m,p,d=self.setup_case()
+        result,calls,state=self.execute(m,p,d)
+        self.assertFalse(result.uncertain,result.reason)
+        self.assertEqual(result.applied,2)
+        self.assertEqual(len(calls),1)
+        self.assertEqual(calls[0],NodeBatch(CID,'release',('B-002','B-003')))
+        self.assertEqual(set(state['userCharacterSkillTreeList'][0]['releasedSkillTreeNodeGroupIds']),
+                         {'S-001','B-001','B-002','B-003'})
+
+    def test_native_reset_batch_leaf_first(self):
+        m,p,d=self.setup_case()
+        d['userCharacterSkillTreeList'][0]['releasedSkillTreeNodeGroupIds']+=['B-002','B-003']
+        p['characters'][CID]['selectedNodeIds']=['B-001']
+        result,calls,_=self.execute(m,p,d)
+        self.assertFalse(result.uncertain,result.reason)
+        self.assertEqual(calls,[NodeBatch(CID,'reset',('B-003','B-002'))])
+
+    def test_maximum_per_rpc_and_cancel_between_bounded_batches(self):
+        m,p,d=self.setup_case()
+        p['characters'][CID]['selectedNodeIds']=[
+            'B-001','B-002','B-003','B-004','B-005','B-006','B-007','B-008']
+        result,calls,_=self.execute(m,p,d,batch_size=3)
+        self.assertFalse(result.uncertain,result.reason)
+        self.assertEqual(result.applied,7)
+        self.assertGreaterEqual(len(calls),3)
+        self.assertTrue(all(1<=len(b.nodes)<=3 for b in calls))
+        result,calls,_=self.execute(m,p,d,batch_size=2,stop_after_first=True)
+        self.assertFalse(result.uncertain)
+        self.assertEqual(len(calls),1)
+        self.assertEqual(result.applied,len(calls[0].nodes))
+
+    def test_budget_not_oversubscribed_inside_batch(self):
+        m,p,d=self.setup_case()
+        d['materials']['item-skill_tree_card-1']=25
+        result,calls,_=self.execute(m,p,d,batch_size=10)
+        self.assertFalse(result.uncertain,result.reason)
+        self.assertEqual(result.applied,1)
+        self.assertEqual(calls,[NodeBatch(CID,'release',('B-002',))])
+        self.assertIn('Insufficient',result.reason)
+
+    def test_uncertain_path_never_grouped(self):
+        m,p,d=self.setup_case()
+        p['characters'][CID]['selectedNodeIds']=['B-001','B-005','B-006']
+        result,calls,_=self.execute(m,p,d,server_check=True)
+        self.assertFalse(result.uncertain,result.reason)
+        self.assertEqual(len(calls),2)
+        self.assertTrue(all(len(group.nodes)==1 for group in calls))
+
+    def test_failed_batch_stops_without_auto_retry(self):
+        m,p,d=self.setup_case()
+        def damage(state):
+            state['userCharacterSkillTreeList'][0]['releasedSkillTreeNodeGroupIds'].append('R-001')
+        result,calls,_=self.execute(m,p,d,mutator=damage)
+        self.assertTrue(result.uncertain)
+        self.assertEqual(result.applied,0)
+        self.assertEqual(len(calls),1)
+        self.assertIn('No automatic retry',result.reason)
+
+    def test_batch_rpc_payload_and_validation(self):
+        class Codec:
+            string_field=staticmethod(lambda number,val:(number,val))
+            message=staticmethod(lambda *parts:parts)
+        group=NodeBatch(CID,'release',('B-002','B-003'))
+        self.assertEqual(rpc_request(group,Codec),
+                         ('rpc.api.SkillTree/ReleaseNode',((1,CID),(2,'B-002'),(2,'B-003'))))
+        self.assertEqual(rpc_request(NodeBatch(CID,'reset',('B-003','B-002')),Codec)[0],
+                         'rpc.api.SkillTree/ResetNode')
+        for bad in (NodeBatch(CID,'release',()),NodeBatch(CID,'release',('S-001',)),
+                    NodeBatch(CID,'release',('B-002','B-002')),
+                    NodeBatch(CID,'connect',('B-002',)),
+                    NodeBatch(CID,'release',tuple('B-%03d'%n for n in range(1,22)))):
+            with self.assertRaises(ValueError):
+                rpc_request(bad,Codec)
+        m,p,d=self.setup_case()
+        with self.assertRaises(ValueError):
+            apply_nodes(p,d,m,'us','test',[],lambda:d,lambda _:None,batch_size=0)
+
+    def test_verify_batch_detects_card_or_board_collateral(self):
+        m,p,d=self.setup_case()
+        after=copy.deepcopy(d)
+        after['userCharacterSkillTreeList'][0]['releasedSkillTreeNodeGroupIds']+=['B-002','B-003']
+        batch=NodeBatch(CID,'release',('B-002','B-003'))
+        self.assertEqual(verify_batch(batch,d,after),(True,[]))
+        after['userCharacterSkillTreeList'][0]['connectedSkillTreeNodeCardIds'][0]='card-evil'
+        self.assertFalse(verify_batch(batch,d,after)[0])
 
 class ResetAllTests(unittest.TestCase):
     def setup_case(self):

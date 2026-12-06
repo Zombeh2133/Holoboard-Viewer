@@ -104,7 +104,30 @@ class ResetGroup:
     nodes: tuple
 
 
+# ReleaseNode and ResetNode each accept repeated node_group_ids on the wire.
+# Limit Apply All batches; Reset All's existing per-member operation is separate.
+MAX_NODE_BATCH=20
+
+
+@dataclass(frozen=True)
+class NodeBatch:
+    character: str
+    kind: str
+    nodes: tuple
+
+
 def rpc_request(change,proto):
+    if isinstance(change,NodeBatch):
+        if (change.kind not in ('release','reset') or
+            not CHAR.fullmatch(change.character) or
+            not 1<=len(change.nodes)<=MAX_NODE_BATCH or
+            len(change.nodes)!=len(set(change.nodes)) or
+            any(not isinstance(n,str) or not NODE.fullmatch(n) or n=='S-001' for n in change.nodes)):
+            raise ValueError('Invalid node batch')
+        return RPC_METHODS[change.kind],proto.message(
+            proto.string_field(1,change.character),
+            *(proto.string_field(2,n) for n in change.nodes))
+
     if isinstance(change,ResetGroup):
         if (not CHAR.fullmatch(change.character) or not change.nodes
             or len(set(change.nodes))!=len(change.nodes)
@@ -118,6 +141,36 @@ def rpc_request(change,proto):
     if not CHAR.fullmatch(change.character) or not NODE.fullmatch(change.socket):raise ValueError('Invalid node or character')
     if change.socket=='S-001':raise ValueError('Root socket cannot be modified as a node')
     return RPC_METHODS[change.kind],proto.message(proto.string_field(1,change.character),proto.string_field(2,change.socket))
+
+def verify_batch(batch,before,after):
+    """Require the exact batch effects and no changes on other boards.
+
+    Material and board-point deductions are expected game-side side effects,
+    but owned cards and all untargeted boards/connectors must be unchanged.
+    """
+    if not isinstance(batch,NodeBatch):
+        raise ValueError('Expected node batch')
+    uid,owned,old=live_state(before)
+    new_uid,new_owned,new=live_state(after)
+    if batch.character not in old or batch.character not in new:
+        return False,[batch.character]
+    nodes,cards=old[batch.character]
+    expected_nodes=set(nodes)
+    expected_cards=dict(cards)
+    if batch.kind=='release':
+        expected_nodes.update(batch.nodes)
+    elif batch.kind=='reset':
+        expected_nodes.difference_update(batch.nodes)
+        for socket in batch.nodes:
+            expected_cards.pop(socket,None)
+    else:
+        raise ValueError('Unknown batch kind')
+    expected=dict(old)
+    expected[batch.character]=(expected_nodes,expected_cards)
+    collateral=[cid for cid in sorted(set(old)|set(new))
+                if expected.get(cid)!=new.get(cid)]
+    return new_uid==uid and new_owned==owned and not collateral,collateral
+
 
 def verify_change(change,before,after):
     uid,_,old=live_state(before);new_uid,_,new=live_state(after)

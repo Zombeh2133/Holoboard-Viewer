@@ -57,6 +57,10 @@ class App:
         self.reset_all=ttk.Button(actions,text='Reset all nodes',command=self.reset_boards,state='disabled')
         self.reset_all.pack(side='left',padx=5)
         self.apply_all=ttk.Button(actions,text='Apply all nodes',command=self.write_all,state='disabled');self.apply_all.pack(side='left',padx=5)
+        ttk.Label(actions,text='Nodes / RPC:').pack(side='left',padx=(8,2))
+        self.batch_size=tk.StringVar(value='10')
+        self.batch_combo=ttk.Combobox(actions,textvariable=self.batch_size,values=['1','5','10','20'],state='readonly',width=3)
+        self.batch_combo.pack(side='left',padx=(0,5))
         self.cancel_button=ttk.Button(actions,text='Stop batch',command=self.stop_batch,state='disabled');self.cancel_button.pack(side='left',padx=5)
         self.server_check=tk.BooleanVar(value=False)
         self.server_check_button=ttk.Checkbutton(actions,text='Let game validate uncertain paths',variable=self.server_check,command=self.change_path_mode)
@@ -210,6 +214,7 @@ class App:
         self.update_button.configure(state='disabled' if self.busy else 'normal')
         self.server_check_button.configure(state='disabled' if self.busy else 'normal')
         self.bridge_button.configure(state='disabled' if self.busy else 'normal')
+        self.batch_combo.configure(state='disabled' if self.busy else 'readonly')
         self.copy_report_button.configure(state='normal' if self.snapshot is not None and self.compare_profile is not None and not self.busy else 'disabled')
     def copy_blocked_report(self):
         if self.snapshot is None or self.compare_profile is None:return
@@ -371,6 +376,7 @@ class App:
         original,region,uid=self.validated
         snapshot=self.snapshot;meta=self.meta
         server_check=self.server_check.get()
+        batch_size=int(self.batch_size.get())
         profile=original
         extra={}
         unresolved={}
@@ -403,16 +409,19 @@ class App:
             'Only node writes are sent. Connectors are always manual; resetting occupied sockets may detach them automatically.\n'
             'Board coordinates are an estimate, and the game can reject an inferred path. Materials may be consumed. Refunds are not guaranteed.\n'
             + ('Uncertain paths will be checked by the game.\n' if server_check else '') +
-            'The app verifies each write, stops on unexpected results, and never retries or rolls back an uncertain write.\n\nProceed?'):
+            f'Apply All groups up to {batch_size} nodes per ReleaseNode/ResetNode RPC (one Holomem and one operation kind per batch). Each batch is verified against the game before another is sent. Uncertain paths use one node per RPC.\n'
+            'The app stops on unexpected results, and never retries or rolls back an uncertain write.\n\nProceed?'):
             return
         self.validated=None;self.cancel_batch.clear();self.batch_running=True
-        self.status.set('Rechecking account before smart node batch…')
+        self.status.set(f'Rechecking account before node batches (up to {batch_size} nodes/RPC)…')
         def job():
             def op(read,modify):
                 result=apply_nodes(profile,snapshot,meta,region,uid,approved,read,modify,
                     self.cancel_batch.is_set,
-                    lambda done,total,c:self.q.put(('progress',f'{done}/{total} verified — {c.kind} {meta.name(c.character)} {c.socket}')),
-                    server_check=server_check)
+                    lambda done,total,b:self.q.put(('progress',
+                        f'{done}/{total} verified — {b.kind} {meta.name(b.character)} batch of {len(b.nodes)}: '
+                        +', '.join(b.nodes[:4])+(' …' if len(b.nodes)>4 else ''))),
+                    server_check=server_check,batch_size=batch_size)
                 if extra_count:
                     result.reason+=f' {extra_count} inferred bridge nodes were in this session plan only; update the original JSON before re-applying.'
                 return result
@@ -503,6 +512,7 @@ def offline_smoke_test(marker):
         assert app.meta.positions('chr-00001')
         assert len(app.tabs.tabs())==2
         assert app.reset_all.cget('text')=='Reset all nodes'
+        assert app.batch_combo.get()=='10'
         assert app.meta.card_name('card-00030-5-uniq-0125-00')!='card-00030-5-uniq-0125-00'
         root.update_idletasks()
     finally:
