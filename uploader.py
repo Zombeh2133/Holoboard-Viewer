@@ -332,6 +332,14 @@ class App:
         p,r,uid=self.validated
         snapshot=self.snapshot;meta=self.meta
         groups,blocked=reset_plan(p,snapshot,meta,r)
+        _,_,boards=live_state(snapshot)
+        occupied=[f'{meta.name(cid)}/{socket}' for cid,(_,cards) in sorted(boards.items())
+                  for socket in sorted(cards) if socket!='S-001']
+        occupied_note=''
+        if occupied:
+            preview=', '.join(occupied[:8])
+            if len(occupied)>8:preview+=f' (+{len(occupied)-8} more)'
+            occupied_note=f'\n{len(occupied)} non-root connector cards are equipped: {preview}\nThese may need manual removal if the game refuses a socket reset.\n'
         blockers='\n'.join(meta.name(cid)+': '+reason for cid,reason in blocked.items())
         if not groups:
             messagebox.showinfo('Reset all nodes',blockers or 'All live boards already have no non-root nodes to reset.')
@@ -342,7 +350,8 @@ class App:
         if len(blocked)>8:blockers='\n'.join(blockers.splitlines()[:8])+f'\n… and {len(blocked)-8} more; full details in the log'
         if not messagebox.askyesno('Confirm reset all nodes',
             f'Account {uid} ({r.upper()})\nReset ALL {total} unlocked non-root nodes on {len(groups)} boards across the ENTIRE ACCOUNT, including members outside the JSON and nodes you intend to unlock again?\n\n{scope}\n\n'
-            'Equipped connectors do NOT protect their nodes. ResetNode may detach connectors automatically; the tool never directly removes or installs a connector. Root S-001 cannot be node-reset. Manage remaining connectors manually in game.\n'
+            'Equipped connectors do NOT protect their nodes. ResetNode may detach cards automatically but may also refuse a socket reset. The tool has no verified connector-detach RPC. Root S-001 cannot be node-reset.\n'
+            + occupied_note
             + ('\nBoards blocked by metadata/region:\n'+blockers+'\n' if blockers else '')
             + '\nRefunds and reset behavior are not guaranteed. Each board is verified; the app stops on unexpected results. No automatic rollback or retry. This does not apply the JSON afterwards.\n\nProceed with the reset?'):
             return
