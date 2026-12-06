@@ -463,6 +463,121 @@ class MissingConnectorPathTests(unittest.TestCase):
         self.assertEqual(writes,[])
         self.assertIn('did not send disconnected unlocks',result.reason)
 
+
+class LaterNodeAutoRouteTests(unittest.TestCase):
+    def setup_case(self):
+        return MissingConnectorPathTests().luna_case()
+
+    def test_selects_later_target_behind_missing_socket(self):
+        from board_batch import later_target_candidate,key
+        m,p,d,luna=self.setup_case()
+        p['characters'][luna]['selectedNodeIds']+=['Y-010','Y-011','Y-014']
+        approved=checked_plan(p,d,m,'us')[0]
+        candidate=later_target_candidate(
+            p,d,m,'us',{key(c) for c in approved})
+        self.assertIsNotNone(candidate)
+        target,socket=candidate
+        self.assertEqual(socket,'S-004')
+        self.assertNotEqual(target.socket,'Y-009')
+        self.assertEqual(target.character,luna)
+        self.assertTrue(target.socket.startswith('Y-'))
+
+    def test_endpoint_auto_buys_missing_socket_and_preserves_it(self):
+        from board_batch import later_target_candidate, key
+        from board_paths import _graph,_route
+        m,p,d,luna=self.setup_case()
+        original=copy.deepcopy(p)
+        calls=[]
+        state=copy.deepcopy(d)
+        def modify(batch):
+            calls.append(batch)
+            self.assertEqual(batch.kind,'release')
+            self.assertEqual(len(batch.nodes),1)
+            # Simulate the game's in-UI auto-route: endpoint request
+            # automatically unlocks the connector socket and target.
+            board=state['userCharacterSkillTreeList'][0]
+            board['releasedSkillTreeNodeGroupIds']+=['S-004',batch.nodes[0]]
+        approved=checked_plan(p,d,m,'us')[0]
+        result=apply_nodes(p,d,m,'us','test',approved,
+                           lambda:copy.deepcopy(state),modify,
+                           later_node_probe=True)
+        self.assertFalse(result.uncertain,result.reason)
+        self.assertEqual(result.applied,1)
+        self.assertEqual(result.total,1)
+        self.assertEqual(calls,[NodeBatch(luna,'release',('Y-009',))])
+        self.assertIn('S-004',result.profile['characters'][luna]['selectedNodeIds'])
+        self.assertNotIn('S-004',p['characters'][luna]['selectedNodeIds'])
+        self.assertEqual(p,original)
+        self.assertIn('extra node',result.reason.lower())
+
+    def test_target_only_without_connector_stops_instead_of_retrying(self):
+        m,p,d,luna=self.setup_case()
+        state=copy.deepcopy(d)
+        calls=[]
+        def modify(batch):
+            calls.append(batch)
+            state['userCharacterSkillTreeList'][0]['releasedSkillTreeNodeGroupIds'].append(batch.nodes[0])
+        approved=checked_plan(p,d,m,'us')[0]
+        result=apply_nodes(p,d,m,'us','test',approved,
+                           lambda:copy.deepcopy(state),modify,
+                           later_node_probe=True)
+        self.assertTrue(result.uncertain)
+        self.assertEqual(result.applied,0)
+        self.assertEqual(len(calls),1)
+        self.assertIn('Required connector socket was not unlocked',result.reason)
+
+    def test_rpc_rejection_stops_after_one_without_sending_socket_rpc(self):
+        m,p,d,luna=self.setup_case()
+        sent=[]
+        def modify(batch):
+            sent.append(batch)
+            raise RuntimeError('private-token-do-not-include')
+        approved=checked_plan(p,d,m,'us')[0]
+        result=apply_nodes(p,d,m,'us','test',approved,
+                           lambda:copy.deepcopy(d),modify,
+                           later_node_probe=True)
+        self.assertTrue(result.uncertain)
+        self.assertEqual(result.applied,0)
+        self.assertEqual(sent,[NodeBatch(luna,'release',('Y-009',))])
+        self.assertIn('Experimental later-node RPC rejected',result.reason)
+        self.assertNotIn('private-token',result.reason)
+
+    def test_disabled_or_insufficient_resources_sends_no_rpc(self):
+        m,p,d,luna=self.setup_case()
+        approved=checked_plan(p,d,m,'us')[0]
+        sent=[]
+        result=apply_nodes(p,d,m,'us','test',approved,
+                           lambda:copy.deepcopy(d),lambda batch:sent.append(batch))
+        self.assertFalse(result.uncertain,result.reason)
+        self.assertEqual(sent,[])
+        d['materials']['item-skill_tree_content-1']=0
+        approved=checked_plan(p,d,m,'us')[0]
+        result=apply_nodes(p,d,m,'us','test',approved,
+                           lambda:copy.deepcopy(d),lambda batch:sent.append(batch),
+                           later_node_probe=True)
+        self.assertFalse(result.uncertain,result.reason)
+        self.assertEqual(sent,[])
+
+    def test_already_activated_socket_uses_regular_connected_batch(self):
+        m,p,d,luna=self.setup_case()
+        d['userCharacterSkillTreeList'][0]['releasedSkillTreeNodeGroupIds'].append('S-004')
+        from board_paths import suggest_required_socket_unlocks
+        working,_=suggest_required_socket_unlocks(p,d,m)
+        approved=checked_plan(working,d,m,'us')[0]
+        state=copy.deepcopy(d)
+        sent=[]
+        def modify(batch):
+            sent.append(batch)
+            board=state['userCharacterSkillTreeList'][0]
+            board['releasedSkillTreeNodeGroupIds'].extend(batch.nodes)
+        result=apply_nodes(working,d,m,'us','test',approved,
+                           lambda:copy.deepcopy(state),modify,
+                           later_node_probe=True)
+        self.assertFalse(result.uncertain,result.reason)
+        self.assertEqual(sent,[NodeBatch(luna,'release',('Y-009',))])
+        self.assertEqual(result.applied,1)
+
+
 class ResetAllTests(unittest.TestCase):
     def setup_case(self):
         m,p,d=fixture()
