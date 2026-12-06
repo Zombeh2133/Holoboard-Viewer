@@ -116,6 +116,10 @@ def preflight(change,meta,data,region,*,server_check=False):
                         issue='Balance unavailable: '+name;break
                     if available<needed:
                         issue=f'Insufficient {name}: {available}/{needed}';break
+            if not issue and nid in ('S-002','S-003','S-004'):
+                issue=('Empty connector socket activation requires in-game action; '
+                       'ReleaseNode was rejected for S-004 (gRPC 3). '
+                       'Unlock in game, then Compare with game')
             if not issue:
                 from board_paths import required_locked_socket
                 socket=required_locked_socket(data,meta,cid,nid)
