@@ -167,13 +167,14 @@ class NativeBatchTests(unittest.TestCase):
         self.assertEqual(calls,[NodeBatch(CID,'release',('B-002',))])
         self.assertIn('Insufficient',result.reason)
 
-    def test_uncertain_path_never_grouped(self):
+    def test_uncertain_paths_never_sent_during_apply_all(self):
         m,p,d=self.setup_case()
         p['characters'][CID]['selectedNodeIds']=['B-001','B-005','B-006']
         result,calls,_=self.execute(m,p,d,server_check=True)
         self.assertFalse(result.uncertain,result.reason)
-        self.assertEqual(len(calls),2)
-        self.assertTrue(all(len(group.nodes)==1 for group in calls))
+        self.assertEqual(calls,[])
+        self.assertEqual(result.applied,0)
+        self.assertIn('disconnected unlocks',result.reason)
 
     def test_failed_batch_stops_without_auto_retry(self):
         m,p,d=self.setup_case()
