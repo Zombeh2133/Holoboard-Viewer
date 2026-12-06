@@ -5,7 +5,7 @@ import tkinter as tk
 from tkinter import ttk,filedialog,messagebox
 from board_import import load_profiles,plan,live_state,confirm_single,rpc_request,verify_change,RPC_METHODS
 from board_metadata import Metadata,COLORS
-from board_batch import apply_nodes,node_changes,reset_plan,reset_all_nodes,later_target_candidate,key
+from board_batch import apply_nodes,node_changes,reset_plan,reset_all_nodes
 from app_update import VERSION,check as check_app_update,install as install_app_update
 from board_checks import decode_balances,checked_plan,preflight,costs,level_for
 from board_paths import suggest_bridges,suggest_required_socket_unlocks,describe_path_gap,blocked_report
@@ -76,16 +76,6 @@ class App:
         self.auto_routes_button.pack(side='left',padx=5)
         ttk.Label(route_actions,text='Send full connected node lists; no isolated distant-node requests.',
                   wraplength=850).pack(side='left',padx=8)
-        experiment_actions=ttk.Frame(root,padding=(10,0));experiment_actions.pack(fill='x')
-        self.later_node_probe=tk.BooleanVar(value=False)
-        self.later_probe_button=ttk.Checkbutton(
-            experiment_actions,
-            text='Try distant-node auto-unlock once (experimental)',
-            variable=self.later_node_probe,command=self.change_later_node_probe)
-        self.later_probe_button.pack(side='left',padx=5)
-        ttk.Label(experiment_actions,
-                  text='One ReleaseNode test only; the game UI route may not work through RPC. May spend extra materials.',
-                  wraplength=780).pack(side='left',padx=8)
         self.update_button=ttk.Button(actions,text='Check for updates',command=self.check_updates);self.update_button.pack(side='right',padx=5)
         ttk.Label(actions,text='v'+VERSION).pack(side='right',padx=5)
         root.protocol('WM_DELETE_WINDOW',self.on_close)
@@ -94,6 +84,7 @@ class App:
         self.tabs=ttk.Notebook(root);self.tabs.pack(fill='both',expand=True,padx=8,pady=4)
         changes_tab=ttk.Frame(self.tabs);self.tabs.add(changes_tab,text='Proposed changes')
         materials_tab=ttk.Frame(self.tabs);self.tabs.add(materials_tab,text='Materials')
+        self.log_tab=ttk.Frame(self.tabs);self.tabs.add(self.log_tab,text='Activity log')
         columns=('character','node','effect','operation','before','after','status')
         table_frame=ttk.Frame(changes_tab);table_frame.pack(fill='both',expand=True,padx=10,pady=5)
         table_frame.rowconfigure(0,weight=1);table_frame.columnconfigure(0,weight=1)
@@ -117,11 +108,41 @@ class App:
         ttk.Checkbutton(detail,text='Zoom into selected node',variable=self.focus,command=self.render_preview).pack(anchor='w',pady=5)
         ttk.Label(detail,text='Filled = unlocked now | hollow = locked | gold ring = selected\nSquare = connector socket; diagram uses actual grid coordinates, not game artwork.',wraplength=650).pack(anchor='w',pady=5)
         self.build_materials(materials_tab)
-        self.log=tk.Text(root,height=4,state='disabled',wrap='word');self.log.pack(fill='x',padx=10,pady=5)
-        ttk.Label(root,text='Only nodes are changed. All connectors are manual in game. Each operation is verified; unexpected results stop the batch.',padding=8).pack(fill='x')
+        self.build_log(self.log_tab)
+        ttk.Label(root,text='Only nodes are changed. Connector sockets must be activated manually in game. Every RPC batch is verified.',padding=8).pack(fill='x')
         root.after(100,self.poll)
         root.after(250,self.refresh_metadata)
         if getattr(sys,'frozen',False):root.after(700,self.startup_update_check)
+    def build_log(self,parent):
+        toolbar=ttk.Frame(parent,padding=(12,8));toolbar.pack(fill='x')
+        ttk.Label(toolbar,text='Activity log — imports, progress, skipped nodes and errors').pack(side='left')
+        ttk.Button(toolbar,text='Copy log',command=self.copy_log).pack(side='right',padx=(5,0))
+        ttk.Button(toolbar,text='Clear log',command=self.clear_log).pack(side='right',padx=(5,0))
+        frame=ttk.Frame(parent,padding=(10,0,10,10));frame.pack(fill='both',expand=True)
+        self.log=tk.Text(frame,state='disabled',wrap='word',font=('Consolas',10),padx=10,pady=8)
+        self.log.pack(side='left',fill='both',expand=True)
+        scroll=ttk.Scrollbar(frame,orient='vertical',command=self.log.yview)
+        scroll.pack(side='right',fill='y')
+        self.log.configure(yscrollcommand=scroll.set)
+    def copy_log(self):
+        content=self.log.get('1.0','end-1c')
+        if not content:return
+        self.root.clipboard_clear();self.root.clipboard_append(content)
+    def clear_log(self):
+        self.log.configure(state='normal')
+        self.log.delete('1.0','end')
+        self.log.configure(state='disabled')
+    def manual_connector_message(self, missing):
+        """One actionable message, grouped by Holomem and exact socket ID."""
+        if not missing:return ''
+        lines=[]
+        for cid,nodes in sorted(missing.items()):
+            lines.append(f'{self.meta.name(cid)} ({cid}): '+', '.join(sorted(nodes)))
+        shown='\n'.join(lines[:12])
+        if len(lines)>12:shown+=f'\n... and {len(lines)-12} more members'
+        return ('Buy these connector socket nodes MANUALLY in the game '
+                '(no card needs to be equipped):\n'+shown+
+                '\nThen select Compare with game and Apply All Nodes again.')
     def build_materials(self,parent):
         self.material_summary=tk.StringVar(value='Compare with the game to read actual balances.')
         ttk.Label(parent,textvariable=self.material_summary,padding=8).pack(fill='x')
@@ -227,7 +248,7 @@ class App:
         self.apply.configure(state='normal' if ok else 'disabled')
         all_ok=(not self.busy and self.validated is not None and (
             any(c.ready for c in node_changes(self.changes)) or
-            ((self.bridge_mode.get() or self.auto_routes.get() or self.later_node_probe.get())
+            ((self.bridge_mode.get() or self.auto_routes.get())
              and any(c.kind=='release' for c in node_changes(self.changes)))))
         self.apply_all.configure(state='normal' if all_ok else 'disabled')
         self.reset_all.configure(state='normal' if not self.busy and self.validated is not None and self.snapshot is not None else 'disabled')
@@ -236,7 +257,6 @@ class App:
         self.server_check_button.configure(state='disabled' if self.busy else 'normal')
         self.bridge_button.configure(state='disabled' if self.busy else 'normal')
         self.auto_routes_button.configure(state='disabled' if self.busy else 'normal')
-        self.later_probe_button.configure(state='disabled' if self.busy else 'normal')
         self.batch_combo.configure(state='disabled' if self.busy else 'readonly')
         self.copy_report_button.configure(state='normal' if self.snapshot is not None and self.compare_profile is not None and not self.busy else 'disabled')
     def copy_blocked_report(self):
@@ -252,18 +272,6 @@ class App:
         self.root.clipboard_clear();self.root.clipboard_append(report)
         self.note(f'Copied {len(lines)} blocked node details to clipboard.')
         messagebox.showinfo('Blocked node report',f'Copied {len(lines)} blocked nodes with member IDs, node IDs and possible missing paths.')
-    def change_later_node_probe(self):
-        if self.later_node_probe.get() and not messagebox.askyesno(
-            'Experimental later-node RPC',
-            'The game UI can buy a path to a distant node, but the ReleaseNode RPC '
-            'previously rejected Y-009 when S-004 was locked. Try ONE more distant '
-            'target for ONE missing connector branch?\n\n'
-            'The game might reject it again, or may buy extra path/connector '
-            'nodes and consume additional materials. Every new node will be '
-            'checked against the live board. No automatic retries.\n\n'
-            'The original JSON will not be modified.'):
-            self.later_node_probe.set(False)
-        self.buttons()
     def change_auto_route(self):
         if self.auto_routes.get():
             self.note('Route-batch mode: Apply All groups connected nodes in one ReleaseNode RPC; no unsupported endpoint-only requests.')
