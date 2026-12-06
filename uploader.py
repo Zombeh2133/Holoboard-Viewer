@@ -426,7 +426,7 @@ class App:
             +additions+unresolved_note+
             'Only node writes are sent. Connectors are always manual; resetting occupied sockets may detach them automatically.\n'
             'Board coordinates are an estimate, and the game can reject an inferred path. Materials may be consumed. Refunds are not guaranteed.\n'
-            + ('Uncertain paths will be checked by the game.\n' if server_check else '') +
+            + ('Uncertain paths will be checked by the game.\n' if server_check else '')
             + (('AUTO-ROUTE ENABLED: The game selects the cheapest path to a distant endpoint and may automatically unlock MORE nodes than listed in the JSON, spending additional materials/board points. The tool will only keep verified, connected new nodes in the current session; the original JSON is not modified. Re-export if you want to keep those extras. One endpoint/RPC is sent and the live board is checked before planning the next.\n')
                if auto_routes else
                (f'Apply All groups up to {batch_size} nodes per ReleaseNode/ResetNode RPC (one Holomem and one operation kind per batch). Each batch is verified after each call.\n'))
