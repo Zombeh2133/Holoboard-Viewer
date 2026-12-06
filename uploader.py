@@ -528,12 +528,14 @@ class App:
                     result.reason+=f' {extra_count} inferred bridge nodes were in this session plan only; update the original JSON before re-applying.'
                 if auto_socket_count and not result.uncertain:
                     _,_,live=live_state(result.data)
-                    missing=sum(
-                        nid not in live[cid][0] and nid not in live[cid][1]
-                        for cid,nodes in auto_sockets.items() if cid in live
-                        for nid in nodes)
-                    if missing:
-                        result.reason+=f' {missing} mandatory connector socket(s) still require in-game activation; Compare with game after unlocking them.'
+                    still_missing={
+                        cid:tuple(nid for nid in nodes
+                                  if cid in live and
+                                  nid not in live[cid][0] and nid not in live[cid][1])
+                        for cid,nodes in auto_sockets.items()}
+                    still_missing={cid:nodes for cid,nodes in still_missing.items() if nodes}
+                    if still_missing:
+                        result.reason+='\n\n'+self.manual_connector_message(still_missing)
                 return result
             return ('batch',profile,region,with_account(region,op))
         self.task(job)
@@ -561,7 +563,9 @@ class App:
                     self.note(v);continue
                 self.busy=False;self.batch_running=False
                 if k=='error':
-                    self.validated=None;self.status.set('Operation failed or unverified. Compare again.');self.note(v);messagebox.showerror('Operation failed',v)
+                    self.validated=None;self.status.set('Operation failed or unverified. Compare again.');self.note(v)
+                    self.tabs.select(self.log_tab)
+                    messagebox.showerror('Operation failed',v)
                 elif v[0]=='batch':
                     _,p,r,result=v
                     if result.uncertain:
@@ -569,10 +573,13 @@ class App:
                         self.table.delete(*self.table.get_children());self.render_materials();self.render_preview()
                         self.status.set(result.reason)
                         self.note(f'{result.applied}/{result.total} verified. '+result.reason)
+                        self.tabs.select(self.log_tab)
                         messagebox.showwarning('Batch stopped',f'{result.applied}/{result.total} verified. '+result.reason)
                     else:
                         self.show(result.profile or p,r,result.data)
                         self.note(f'{result.applied}/{result.total} verified. '+result.reason)
+                        if result.applied<result.total:
+                            self.tabs.select(self.log_tab)
                         messagebox.showinfo('Batch result',f'{result.applied}/{result.total} verified. '+result.reason)
                 elif v[0]=='update-check':
                     _,update,silent,error=v
