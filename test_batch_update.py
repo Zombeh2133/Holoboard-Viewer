@@ -510,6 +510,37 @@ class LaterNodeAutoRouteTests(unittest.TestCase):
         self.assertEqual(p,original)
         self.assertIn('extra node',result.reason.lower())
 
+    def test_one_later_target_skips_earlier_desired_nodes_bought_by_game(self):
+        from board_batch import later_target_candidate,key
+        from board_paths import _graph,_route
+        m,p,d,luna=self.setup_case()
+        p['characters'][luna]['selectedNodeIds']+=['Y-010','Y-011','Y-014']
+        approved=checked_plan(p,d,m,'us')[0]
+        candidate=later_target_candidate(
+            p,d,m,'us',{key(change) for change in approved})
+        self.assertIsNotNone(candidate)
+        target,socket=candidate
+        self.assertEqual(socket,'S-004')
+        self.assertNotEqual(target.socket,'Y-009')
+        state=copy.deepcopy(d)
+        calls=[]
+        def modify(batch):
+            calls.append(batch)
+            self.assertEqual(batch,NodeBatch(luna,'release',(target.socket,)))
+            # The server buys the selected target and intermediate
+            # desired nodes through its own route.
+            all_desired={'Y-009','Y-010','Y-011','Y-014'}
+            state['userCharacterSkillTreeList'][0]['releasedSkillTreeNodeGroupIds'].extend(
+                ['S-004',*sorted(all_desired)])
+        result=apply_nodes(p,d,m,'us','test',approved,lambda:copy.deepcopy(state),
+                           modify,later_node_probe=True,batch_size=10)
+        self.assertFalse(result.uncertain,result.reason)
+        self.assertEqual(len(calls),1)
+        self.assertEqual(result.applied,4)
+        self.assertEqual(result.total,4)
+        self.assertIn('S-004',result.profile['characters'][luna]['selectedNodeIds'])
+        self.assertIn('extra node',result.reason.lower())
+
     def test_target_only_without_connector_stops_instead_of_retrying(self):
         m,p,d,luna=self.setup_case()
         state=copy.deepcopy(d)
