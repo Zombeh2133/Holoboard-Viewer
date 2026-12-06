@@ -148,12 +148,29 @@ def suggest_required_socket_unlocks(profile,data,meta):
         released,cards=boards[cid]
         active=released|set(cards)|{'S-001'}
         required=set()
+        preserve=set()
+        # A manually activated empty socket is absent from the source JSON,
+        # but must be retained for all desired nodes beyond it. Otherwise
+        # Apply All would incorrectly propose resetting it after unlocking
+        # the outer branch.
+        pos=meta.positions(cid)
+        graph=_graph(pos,{n for n in pos if meta.node(cid,n)})
         for target in sorted(selected):
-            if target in active or target.startswith('S-'):
+            if target not in graph or target.startswith('S-'):
                 continue
-            socket=required_locked_socket(data,meta,cid,target)
-            if socket and socket not in selected and socket not in active:
-                required.add(socket)
+            for socket in ('S-002','S-003','S-004'):
+                if socket not in graph or socket in selected:
+                    continue
+                without={n:tuple(v for v in neighbours if v!=socket)
+                         for n,neighbours in graph.items() if n!=socket}
+                if _route(without,active,target):
+                    continue
+                if socket in active:
+                    preserve.add(socket)
+                else:
+                    required.add(socket)
+        if preserve:
+            board['selectedNodeIds']=sorted(set(board['selectedNodeIds'])|preserve)
         if required:
             additions[cid]=tuple(sorted(required))
     return augmented,additions
