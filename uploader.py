@@ -68,6 +68,14 @@ class App:
         self.bridge_mode=tk.BooleanVar(value=False)
         self.bridge_button=ttk.Checkbutton(actions,text='Add missing path nodes',variable=self.bridge_mode,command=self.buttons)
         self.bridge_button.pack(side='left',padx=5)
+        route_actions=ttk.Frame(root,padding=(10,0));route_actions.pack(fill='x')
+        self.auto_routes=tk.BooleanVar(value=True)
+        self.auto_routes_button=ttk.Checkbutton(
+            route_actions,text='Use game auto-route to distant nodes (fewer RPCs)',
+            variable=self.auto_routes,command=self.change_auto_route)
+        self.auto_routes_button.pack(side='left',padx=5)
+        ttk.Label(route_actions,text='The game may automatically purchase additional route nodes. Each response is checked.',
+                  wraplength=850).pack(side='left',padx=8)
         self.update_button=ttk.Button(actions,text='Check for updates',command=self.check_updates);self.update_button.pack(side='right',padx=5)
         ttk.Label(actions,text='v'+VERSION).pack(side='right',padx=5)
         root.protocol('WM_DELETE_WINDOW',self.on_close)
@@ -207,13 +215,17 @@ class App:
         change=self.selected_change()
         ok=not self.busy and self.validated is not None and change is not None and change.ready
         self.apply.configure(state='normal' if ok else 'disabled')
-        all_ok=(not self.busy and self.validated is not None and (any(c.ready for c in node_changes(self.changes)) or (self.bridge_mode.get() and any(c.kind=='release' for c in node_changes(self.changes)))))
+        all_ok=(not self.busy and self.validated is not None and (
+            any(c.ready for c in node_changes(self.changes)) or
+            ((self.bridge_mode.get() or self.auto_routes.get())
+             and any(c.kind=='release' for c in node_changes(self.changes)))))
         self.apply_all.configure(state='normal' if all_ok else 'disabled')
         self.reset_all.configure(state='normal' if not self.busy and self.validated is not None and self.snapshot is not None else 'disabled')
         self.cancel_button.configure(state='normal' if self.batch_running and not self.cancel_batch.is_set() else 'disabled')
         self.update_button.configure(state='disabled' if self.busy else 'normal')
         self.server_check_button.configure(state='disabled' if self.busy else 'normal')
-        self.bridge_button.configure(state='disabled' if self.busy else 'normal')
+        self.bridge_button.configure(state='disabled' if self.busy or self.auto_routes.get() else 'normal')
+        self.auto_routes_button.configure(state='disabled' if self.busy else 'normal')
         self.batch_combo.configure(state='disabled' if self.busy else 'readonly')
         self.copy_report_button.configure(state='normal' if self.snapshot is not None and self.compare_profile is not None and not self.busy else 'disabled')
     def copy_blocked_report(self):
@@ -229,6 +241,10 @@ class App:
         self.root.clipboard_clear();self.root.clipboard_append(report)
         self.note(f'Copied {len(lines)} blocked node details to clipboard.')
         messagebox.showinfo('Blocked node report',f'Copied {len(lines)} blocked nodes with member IDs, node IDs and possible missing paths.')
+    def change_auto_route(self):
+        if self.auto_routes.get():
+            self.note('Game auto-route mode: Apply All requests distant endpoints first and may purchase extra path nodes. No extra card placements.')
+        self.buttons()
     def change_path_mode(self):
         if self.server_check.get() and not messagebox.askyesno('Uncertain board paths',
             'Board coordinates are not an authoritative dependency graph. This option lets the game decide uncertain node paths. A reset could affect dependent nodes or materials. Every write is verified; the app stops on a rejection, unexpected change or uncertain result. Nothing is automatically rolled back. Enable this option?'):
@@ -330,7 +346,7 @@ class App:
         self.root.destroy()
     def stop_batch(self):
         self.cancel_batch.set()
-        self.status.set('Stopping after the current node operation…')
+        self.status.set('Stopping after the current RPC batch…')
         self.buttons()
     def reset_boards(self):
         if self.busy or not self.validated or self.snapshot is None:return
@@ -377,12 +393,14 @@ class App:
         snapshot=self.snapshot;meta=self.meta
         server_check=self.server_check.get()
         batch_size=int(self.batch_size.get())
+        auto_routes=self.auto_routes.get()
         profile=original
         extra={}
         unresolved={}
-        if self.bridge_mode.get():
+        if self.bridge_mode.get() and not auto_routes:
             profile,extra,unresolved=suggest_bridges(original,snapshot,meta)
-        approved=node_changes(checked_plan(profile,snapshot,meta,region,server_check=server_check)[0])
+        approved=node_changes(checked_plan(profile,snapshot,meta,region,
+                                        server_check=server_check or auto_routes)[0])
         if not any(c.ready for c in approved):
             messagebox.showinfo('No eligible nodes',
                 'No node unlocks or resets are currently eligible. Copy the blocked node report to inspect inferred missing paths, levels or materials. You can optionally enable Add missing path nodes (extra unlocks) or Let game validate uncertain paths.')
@@ -409,11 +427,15 @@ class App:
             'Only node writes are sent. Connectors are always manual; resetting occupied sockets may detach them automatically.\n'
             'Board coordinates are an estimate, and the game can reject an inferred path. Materials may be consumed. Refunds are not guaranteed.\n'
             + ('Uncertain paths will be checked by the game.\n' if server_check else '') +
-            f'Apply All groups up to {batch_size} nodes per ReleaseNode/ResetNode RPC (one Holomem and one operation kind per batch). Each batch is verified against the game before another is sent. Uncertain paths use one node per RPC.\n'
+            + (('AUTO-ROUTE ENABLED: The game selects the cheapest path to a distant endpoint and may automatically unlock MORE nodes than listed in the JSON, spending additional materials/board points. The tool will only keep verified, connected new nodes in the current session; the original JSON is not modified. Re-export if you want to keep those extras. One endpoint/RPC is sent and the live board is checked before planning the next.\n')
+               if auto_routes else
+               (f'Apply All groups up to {batch_size} nodes per ReleaseNode/ResetNode RPC (one Holomem and one operation kind per batch). Each batch is verified after each call.\n'))
+            +f'Resets still use up to {batch_size} nodes per ResetNode RPC.\n'
             'The app stops on unexpected results, and never retries or rolls back an uncertain write.\n\nProceed?'):
             return
         self.validated=None;self.cancel_batch.clear();self.batch_running=True
-        self.status.set(f'Rechecking account before node batches (up to {batch_size} nodes/RPC)…')
+        self.status.set('Rechecking account before game auto-route requests…' if auto_routes else
+                        f'Rechecking account before node batches (up to {batch_size} nodes/RPC)…')
         def job():
             def op(read,modify):
                 result=apply_nodes(profile,snapshot,meta,region,uid,approved,read,modify,
@@ -421,7 +443,7 @@ class App:
                     lambda done,total,b:self.q.put(('progress',
                         f'{done}/{total} verified — {b.kind} {meta.name(b.character)} batch of {len(b.nodes)}: '
                         +', '.join(b.nodes[:4])+(' …' if len(b.nodes)>4 else ''))),
-                    server_check=server_check,batch_size=batch_size)
+                    server_check=server_check,batch_size=batch_size,auto_routes=auto_routes)
                 if extra_count:
                     result.reason+=f' {extra_count} inferred bridge nodes were in this session plan only; update the original JSON before re-applying.'
                 return result
@@ -461,7 +483,7 @@ class App:
                         self.note(f'{result.applied}/{result.total} verified. '+result.reason)
                         messagebox.showwarning('Batch stopped',f'{result.applied}/{result.total} verified. '+result.reason)
                     else:
-                        self.show(p,r,result.data)
+                        self.show(result.profile or p,r,result.data)
                         self.note(f'{result.applied}/{result.total} verified. '+result.reason)
                         messagebox.showinfo('Batch result',f'{result.applied}/{result.total} verified. '+result.reason)
                 elif v[0]=='update-check':
@@ -513,6 +535,7 @@ def offline_smoke_test(marker):
         assert len(app.tabs.tabs())==2
         assert app.reset_all.cget('text')=='Reset all nodes'
         assert app.batch_combo.get()=='10'
+        assert app.auto_routes.get()
         assert app.meta.card_name('card-00030-5-uniq-0125-00')!='card-00030-5-uniq-0125-00'
         root.update_idletasks()
     finally:
