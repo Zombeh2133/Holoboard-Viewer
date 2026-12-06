@@ -76,3 +76,12 @@ Observed in-game behavior: resetting an occupied socket with `SkillTree/ResetNod
 After each board reset, the app verifies that all targeted nodes are no longer released and that **every card at a targeted socket has been detached**. Unrelated nodes, connectors and owned inventory must be unchanged. It immediately stops on uncertain responses, failed verification or game rejection; it does not automatically retry or roll back. The normal single-node reset path is held to the same rule, and Apply all can reset unwanted equipped non-root sockets when comparing with a preset. Card placement remains manual.
 
 The root `S-001` is never reset, and server eligibility still applies. Newly targeted occupied-only sockets are not guaranteed to be accepted by every server build until tested; a rejection stops the operation instead of retrying.
+
+
+## v0.2.9 — Native multi-node RPC batches for Apply all nodes
+
+`SkillTree/ReleaseNode` and `SkillTree/ResetNode` both accept **repeated** `node_group_ids`. Apply all nodes now sends up to **10 nodes per RPC** by default, configurable via **Nodes / RPC** (1, 5, 10 or 20). Only one Holomem and one method (release or reset) are included in each request; it never creates connector card-placement RPCs. The app reads and verifies the entire live board after each **batch** instead of after every single node, reducing calls substantially for large imports.
+
+Batch selection is **conservative**. It first chooses locally eligible nodes, simulates each chosen node and deducts its known material/board-point costs before selecting the next, preserving inferred root-out unlock and leaf-in reset order. Unknown or uncertain path changes are sent **one node per request**, even if the configured batch size is larger. It cannot guarantee the server will validate all dependencies within a multi-node request: the first unexpected rejection or collateral change stops the operation without retrying. No automatic split/retry of rejected batches is performed. Choose **1** to return to the original single-node behavior. The user must confirm the total unlocks/resets and configured batch size before starting, and **Stop batch** cancels between verified requests. Progress is reported in verified node counts and grouped node IDs; the configured size is a **maximum**, not a promise that every batch is full.
+
+Account-wide Reset All keeps its existing separate bulk reset (one operation per eligible member) and is unaffected by this setting.
