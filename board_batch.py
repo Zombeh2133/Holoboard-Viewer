@@ -260,7 +260,10 @@ def apply_nodes(profile, snapshot, meta, region, uid, approved, read, modify,
     while pending:
         if cancelled():
             return BatchResult(data,applied,total,'Cancelled between verified batches.')
-        if later_node_probe:
+        # Exactly one speculative request per Apply All invocation; if it
+        # succeeds, resume normal connected batches. A second missing socket
+        # requires another explicit confirmation in a new run.
+        if later_node_probe and not probed_branches:
             candidate=later_target_candidate(
                 working_profile,data,meta,region,pending,probed_branches)
             if candidate:
@@ -351,7 +354,11 @@ def apply_nodes(profile, snapshot, meta, region, uid, approved, read, modify,
                 reason+=' Optional game path validation may help.'
             if lines:
                 reason+=' Example: '+lines[0]
-            return BatchResult(data,applied,total,reason)
+            if extra_route_nodes:
+                count=sum(len(nodes) for nodes in extra_route_nodes.values())
+                reason+=f' {count} extra route node(s) retained in this session only.'
+            return BatchResult(data,applied,total,reason,
+                               profile=working_profile if later_node_probe else None)
 
         # First resolve any currently eligible connector socket purchases.
         # This is a separate ReleaseNode with exactly one S-002/3/4 ID;
