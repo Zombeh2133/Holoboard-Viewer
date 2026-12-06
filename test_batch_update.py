@@ -26,8 +26,9 @@ class BatchTests(unittest.TestCase):
         def modify(c):
             calls.append(c)
             nodes=state['userCharacterSkillTreeList'][0]['releasedSkillTreeNodeGroupIds']
-            if c.kind=='release':nodes.append(c.socket)
-            else:nodes.remove(c.socket)
+            for node in c.nodes:
+                if c.kind=='release':nodes.append(node)
+                else:nodes.remove(node)
             if mutator:mutator(state)
         approved=checked_plan(p,d,m,'us')[0]
         result=apply_nodes(p,d,m,'us','test',approved,lambda:copy.deepcopy(state),modify,cancelled,batch_size=1)
@@ -35,7 +36,7 @@ class BatchTests(unittest.TestCase):
     def test_unlock_chain(self):
         m,p,d=self.setup_case()
         result,calls=self.run_batch(m,p,d)
-        self.assertEqual([c.socket for c in calls],['B-002','B-003'])
+        self.assertEqual([n for c in calls for n in c.nodes],['B-002','B-003'])
         self.assertEqual(result.applied,2)
         self.assertFalse(result.uncertain)
     def test_reset_chain(self):
@@ -43,7 +44,7 @@ class BatchTests(unittest.TestCase):
         d['userCharacterSkillTreeList'][0]['releasedSkillTreeNodeGroupIds']+=['B-002','B-003']
         p['characters'][CID]['selectedNodeIds']=['B-001']
         result,calls=self.run_batch(m,p,d)
-        self.assertEqual([c.socket for c in calls],['B-003','B-002'])
+        self.assertEqual([n for c in calls for n in c.nodes],['B-003','B-002'])
         self.assertEqual(result.applied,2)
     def test_stop_collateral(self):
         m,p,d=self.setup_case()
