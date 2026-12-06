@@ -63,3 +63,75 @@ def apply_nodes(profile, snapshot, meta, region, uid, approved, read, modify,
         pending.remove(key(c))
         applied+=1
     return BatchResult(data,applied,total,'All confirmed node changes verified.')
+
+
+def reset_plan(profile, data, meta, region):
+    """Plan a clean node slate only for boards in the chosen preset.
+
+    Preserve the root and every connector. Boards with occupied non-root
+    sockets are skipped rather than guessing how the server handles them.
+    """
+    from board_import import ResetGroup, NODE, CHAR
+    _,_,boards=live_state(data)
+    groups=[]
+    blocked={}
+    for cid in sorted(profile['characters']):
+        if cid not in boards:
+            blocked[cid]='No live board returned'
+            continue
+        nodes,cards=boards[cid]
+        targets=nodes-{'S-001'}
+        if not targets:
+            continue
+        if region.lower()=='jp':
+            blocked[cid]='JP master data not verified'
+        elif not data.get('masterVersion') or data['masterVersion']!=meta.data.get('masterVersion'):
+            blocked[cid]='Live master version differs; refresh metadata first'
+        elif not CHAR.fullmatch(cid) or any(not NODE.fullmatch(n) or n not in meta.positions(cid) or not meta.node(cid,n) for n in targets):
+            blocked[cid]='Unknown node or board in current metadata'
+        elif set(cards)-{'S-001'}:
+            blocked[cid]='Remove equipped non-root connectors in game first: '+', '.join(sorted(set(cards)-{'S-001'}))
+        else:
+            groups.append(ResetGroup(cid,tuple(sorted(targets))))
+    return groups,blocked
+
+
+def reset_all_nodes(profile, snapshot, meta, region, uid, approved, read, modify,
+                    cancelled=lambda:False, progress=lambda *_:None):
+    """One explicit, complete reset list per approved member, verified before continuing."""
+    approved=tuple(approved)
+    total=sum(len(g.nodes) for g in approved)
+    data=read()
+    if live_state(data)!=live_state(snapshot) or live_state(data)[0]!=uid:
+        return BatchResult(data,0,total,'Account, cards or boards changed; compare again.',True)
+    if data.get('masterVersion')!=snapshot.get('masterVersion'):
+        return BatchResult(data,0,total,'Master version changed; compare again.',True)
+    planned,blocked=reset_plan(profile,data,meta,region)
+    if tuple(planned)!=approved:
+        return BatchResult(data,0,total,'Reset targets changed; compare again.',True)
+    applied=0
+    for group in approved:
+        if cancelled():
+            return BatchResult(data,applied,total,'Reset cancelled between boards.')
+        progress(applied,total,group)
+        if cancelled():
+            return BatchResult(data,applied,total,'Reset cancelled between boards.')
+        old_uid,owned,boards=live_state(data)
+        expected=dict(boards)
+        nodes,cards=boards[group.character]
+        expected[group.character]=(nodes-set(group.nodes),cards)
+        try:
+            modify(group)
+            updated=read()
+            new_uid,new_owned,new_boards=live_state(updated)
+        except Exception:
+            return BatchResult(data,applied,total,'Reset or verification failed; outcome uncertain. Compare again.',True)
+        if (new_uid!=old_uid or new_owned!=owned or new_boards!=expected
+            or updated.get('masterVersion')!=data.get('masterVersion')):
+            return BatchResult(updated,applied,total,'Unexpected reset result; stopped. Compare again.',True)
+        data=updated
+        applied+=len(group.nodes)
+    reason='All approved node resets verified. Original preset is ready to compare again.'
+    if blocked:
+        reason+=' '+str(len(blocked))+' board(s) skipped; resolve their listed blockers before resetting.'
+    return BatchResult(data,applied,total,reason)

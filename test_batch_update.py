@@ -5,9 +5,9 @@ import tempfile
 import unittest
 from pathlib import Path
 from unittest.mock import patch
-from board_import import plan
+from board_import import plan, ResetGroup, rpc_request
 from board_checks import checked_plan
-from board_batch import apply_nodes
+from board_batch import apply_nodes, reset_plan, reset_all_nodes
 from app_update import parse_manifest,download
 from test_board_compare import fixture,CID,A,B
 
@@ -67,6 +67,82 @@ class BatchTests(unittest.TestCase):
         result,calls=self.run_batch(m,p,d)
         self.assertFalse(result.uncertain);self.assertEqual(calls,[])
         self.assertIn('Insufficient',result.reason)
+
+class ResetAllTests(unittest.TestCase):
+    def setup_case(self):
+        m,p,d=fixture()
+        d['userCharacterSkillTreeList'][0]['releasedSkillTreeNodeGroupIds']+=['B-002','B-003']
+        # Another live board must never be touched.
+        other=copy.deepcopy(d['userCharacterSkillTreeList'][0])
+        other['characterId']='chr-00002'
+        d['userCharacterSkillTreeList'].append(other)
+        return m,p,d
+
+    def test_scope_and_root(self):
+        m,p,d=self.setup_case()
+        groups,blocked=reset_plan(p,d,m,'us')
+        self.assertEqual(groups,[ResetGroup(CID,('B-001','B-002','B-003'))])
+        self.assertEqual(blocked,{})
+        state=copy.deepcopy(d)
+        calls=[]
+        def modify(group):
+            calls.append(group)
+            b=state['userCharacterSkillTreeList'][0]
+            b['releasedSkillTreeNodeGroupIds']=[n for n in b['releasedSkillTreeNodeGroupIds'] if n not in group.nodes]
+        result=reset_all_nodes(p,d,m,'us','test',groups,lambda:copy.deepcopy(state),modify)
+        self.assertEqual(result.applied,3)
+        self.assertFalse(result.uncertain)
+        self.assertEqual(len(calls),1)
+        self.assertEqual(state['userCharacterSkillTreeList'][0]['releasedSkillTreeNodeGroupIds'],['S-001'])
+        self.assertEqual(state['userCharacterSkillTreeList'][0]['connectedSkillTreeNodeCardIds'],[A])
+        self.assertEqual(state['userCharacterSkillTreeList'][1],d['userCharacterSkillTreeList'][1])
+        self.assertEqual(p['characters'][CID]['selectedNodeIds'],['B-002'])
+        self.assertEqual(plan(p,result.data)[1],1)
+
+    def test_blocked_socket_and_version(self):
+        m,p,d=self.setup_case()
+        b=d['userCharacterSkillTreeList'][0]
+        b['connectedSkillTreeNodeGroupIds'].append('S-002')
+        b['connectedSkillTreeNodeCardIds'].append(B)
+        groups,blocked=reset_plan(p,d,m,'us')
+        self.assertEqual(groups,[])
+        self.assertIn('S-002',blocked[CID])
+        b['connectedSkillTreeNodeGroupIds'].pop()
+        b['connectedSkillTreeNodeCardIds'].pop()
+        d['masterVersion']='stale'
+        self.assertEqual(reset_plan(p,d,m,'us')[0],[])
+        self.assertEqual(reset_plan(p,d,m,'jp')[0],[])
+
+    def test_cancel_stale_and_unexpected(self):
+        m,p,d=self.setup_case()
+        groups,_=reset_plan(p,d,m,'us')
+        state=copy.deepcopy(d)
+        calls=[]
+        def modify(group):
+            calls.append(group)
+            state['userCharacterSkillTreeList'][0]['releasedSkillTreeNodeGroupIds']=['S-001']
+            state['userCharacterSkillTreeList'][1]['releasedSkillTreeNodeGroupIds']=[]
+        result=reset_all_nodes(p,d,m,'us','test',groups,lambda:copy.deepcopy(state),modify,lambda:True)
+        self.assertEqual(calls,[])
+        self.assertFalse(result.uncertain)
+        state['userCharacterSkillTreeList'][0]['releasedSkillTreeNodeGroupIds'].append('R-001')
+        result=reset_all_nodes(p,d,m,'us','test',groups,lambda:copy.deepcopy(state),modify)
+        self.assertTrue(result.uncertain)
+        self.assertEqual(calls,[])
+        state=copy.deepcopy(d)
+        result=reset_all_nodes(p,d,m,'us','test',groups,lambda:copy.deepcopy(state),modify)
+        self.assertTrue(result.uncertain)
+        self.assertEqual(len(calls),1)
+
+    def test_bulk_encoding(self):
+        class Codec:
+            string_field=staticmethod(lambda n,v:(n,v))
+            message=staticmethod(lambda *parts:parts)
+        self.assertEqual(rpc_request(ResetGroup(CID,('B-001','B-002')),Codec),
+            ('rpc.api.SkillTree/ResetNode',((1,CID),(2,'B-001'),(2,'B-002'))))
+        for nodes in ((),('S-001',),('B-001','B-001')):
+            with self.assertRaises(ValueError):
+                rpc_request(ResetGroup(CID,nodes),Codec)
 
 class UpdateTests(unittest.TestCase):
     def manifest(self,blob=b'MZexample'):
