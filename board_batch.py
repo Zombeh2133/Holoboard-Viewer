@@ -15,7 +15,11 @@ def node_changes(changes):
 class BatchResult:
     data: dict
     applied: int
-    todef _apply_order(change,meta):
+    total: int
+    reason: str
+    uncertain: bool=False
+
+def _apply_order(change,meta):
     """Stable root-out unlock and leaf-in reset preference."""
     x,y=meta.positions(change.character)[change.socket]
     distance=abs(x)+abs(y)
@@ -149,8 +153,6 @@ def apply_nodes(profile, snapshot, meta, region, uid, approved, read, modify,
             pending.remove(key(change))
         applied+=len(selected)
     return BatchResult(data,applied,total,'All confirmed node changes verified in bounded RPC batches.')
-plied,total,'All confirmed node changes verified.')
-
 
 def reset_plan(profile, data, meta, region):
     """Target unlocked nodes and occupied non-root socket IDs account-wide.
