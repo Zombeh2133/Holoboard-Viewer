@@ -451,7 +451,7 @@ class App:
                 + (first+'\n\n' if first else '')
                 + 'Activate the required connector socket in the game first (no card is required), then Compare with game and Apply All again. The game-validation override does not bypass this safety rule.')
             return
-        if not any(c.ready for c in approved):
+        if not any(c.ready for c in approved) and not remote_candidate:
             messagebox.showinfo('No eligible nodes',
                 'No locally connected node changes are eligible. Use Copy blocked node report to inspect missing paths, levels, materials and connector sockets.')
             return
@@ -474,8 +474,10 @@ class App:
                 f'\nCONNECTOR SOCKETS REQUIRING MANUAL IN-GAME ACTIVATION: {auto_socket_count}\n'
                 'These socket nodes are missing from the JSON but required to reach desired branches. '
                 'The game rejected ReleaseNode for empty S-004 (gRPC 3), so this app will NOT attempt '
-                'to buy connector sockets with that unverified RPC. Other eligible node unlocks can proceed, '
-                'but dependent branches remain blocked until you activate the socket in the game and compare again.\n'
+                'to buy connector sockets directly with that RPC. '
+                + ('An explicitly enabled ONE-TIME distant-node test may let the game unlock this socket as part of a route; success is not proven.\n'
+                   if remote_candidate else
+                   'Dependent branches remain blocked until you activate the socket in game and compare again.\n')
                 +preview+'\nDo not confuse an empty socket with an installed connector card. '
                 'No connector cards will be placed.\n')
         additions=''
@@ -515,8 +517,11 @@ class App:
             +'The app stops on unexpected results, and never retries or rolls back an uncertain write.\n\nProceed?'):
             return
         self.validated=None;self.cancel_batch.clear();self.batch_running=True
-        self.status.set('Rechecking account before connected route batches…' if auto_routes else
-                        f'Rechecking account before node batches (up to {batch_size} nodes/RPC)…')
+        self.status.set(
+            'Rechecking account before ONE experimental distant-node request…'
+            if remote_candidate else
+            ('Rechecking account before connected route batches…' if auto_routes else
+             f'Rechecking account before node batches (up to {batch_size} nodes/RPC)…'))
         def job():
             def op(read,modify):
                 result=apply_nodes(profile,snapshot,meta,region,uid,approved,read,modify,
