@@ -96,6 +96,40 @@ def suggest_bridges(profile, data, meta):
     return augmented,additions,unresolved
 
 
+def required_locked_socket(data,meta,cid,nid):
+    """Find a connector socket every inferred root-to-node path crosses.
+
+    This is a conservative safety guard, not a proof of the game's exact
+    routing. It is intentionally applied even when 'let game validate'
+    is enabled, so a remote disconnected branch is not sent blindly.
+    """
+    _,_,boards=live_state(data)
+    if cid not in boards:
+        return None
+    pos=meta.positions(cid)
+    graph=_graph(pos,{n for n in pos if meta.node(cid,n)})
+    if nid not in graph or 'S-001' not in graph:
+        return None
+    released,cards=boards[cid]
+    active=set(released)|set(cards)|{'S-001'}
+    # If already adjacent/reachable without buying intermediate nodes,
+    # connector gating is unnecessary.
+    from board_checks import reachable
+    if nid in reachable(pos,active|{nid}):
+        return None
+    for socket in ('S-002','S-003','S-004'):
+        if socket not in graph or socket in active or nid==socket:
+            continue
+        # The connector is mandatory only if the entire master-data graph
+        # loses access to this node without the socket. Avoid guessing if
+        # some alternative route exists.
+        without={n:tuple(x for x in edges if x!=socket)
+                 for n,edges in graph.items() if n!=socket}
+        if not _route(without,active,nid):
+            return socket
+    return None
+
+
 def describe_path_gap(profile,data,meta,cid,nid):
     """Explain local grid inference without claiming game prerequisites."""
     _,_,boards=live_state(data)
