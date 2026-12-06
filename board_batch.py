@@ -162,5 +162,5 @@ def reset_all_nodes(profile, snapshot, meta, region, uid, approved, read, modify
     if remaining:
         preview=', '.join(remaining[:8])
         if len(remaining)>8:preview+=f' (+{len(remaining)-8} more)'
-        reason+=f' {len(remaining)} equipped non-root connector(s) remain for manual removal: {preview}.'
+        reason+=f' {len(remaining)} equipped non-root connector(s) remain; remove manually in game: {preview}.'
     return BatchResult(data,applied,total,reason)
