@@ -62,7 +62,7 @@ class App:
         self.server_check_button=ttk.Checkbutton(actions,text='Let game validate uncertain paths',variable=self.server_check,command=self.change_path_mode)
         self.server_check_button.pack(side='left',padx=5)
         self.bridge_mode=tk.BooleanVar(value=False)
-        self.bridge_button=ttk.Checkbutton(actions,text='Add missing path nodes',variable=self.bridge_mode)
+        self.bridge_button=ttk.Checkbutton(actions,text='Add missing path nodes',variable=self.bridge_mode,command=self.buttons)
         self.bridge_button.pack(side='left',padx=5)
         self.update_button=ttk.Button(actions,text='Check for updates',command=self.check_updates);self.update_button.pack(side='right',padx=5)
         ttk.Label(actions,text='v'+VERSION).pack(side='right',padx=5)
@@ -201,7 +201,7 @@ class App:
         change=self.selected_change()
         ok=not self.busy and self.validated is not None and change is not None and change.ready
         self.apply.configure(state='normal' if ok else 'disabled')
-        all_ok=not self.busy and self.validated is not None and any(c.ready for c in node_changes(self.changes))
+        all_ok=(not self.busy and self.validated is not None and (any(c.ready for c in node_changes(self.changes)) or (self.bridge_mode.get() and any(c.kind=='release' for c in node_changes(self.changes)))))
         self.apply_all.configure(state='normal' if all_ok else 'disabled')
         self.reset_all.configure(state='normal' if not self.busy and self.validated is not None and self.snapshot is not None else 'disabled')
         self.cancel_button.configure(state='normal' if self.batch_running and not self.cancel_batch.is_set() else 'disabled')
