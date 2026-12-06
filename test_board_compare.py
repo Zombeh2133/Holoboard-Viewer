@@ -71,18 +71,22 @@ class CompareTests(unittest.TestCase):
         self.assertIn('Insufficient',preflight(release,m,d,'us',server_check=True).issue)
         d['masterVersion']='different'
         self.assertIn('version',preflight(release,m,d,'us',server_check=True).issue)
-    def test_socket_targets_preserved(self):
+    def test_connector_ignored_even_at_occupied_node(self):
         from board_import import plan
         m,p,d=fixture()
-        b=d['userCharacterSkillTreeList'][0]
-        b['connectedSkillTreeNodeGroupIds'].append('S-002')
-        b['connectedSkillTreeNodeCardIds'].append(B)
+        board=d['userCharacterSkillTreeList'][0]
+        board['releasedSkillTreeNodeGroupIds'].append('S-002')
+        board['connectedSkillTreeNodeGroupIds'].append('S-002')
+        board['connectedSkillTreeNodeCardIds'].append(B)
         p['characters'][CID]['connectCards']['S-002']=B
         p['characters'][CID]['connectCards']['S-001']=A
-        self.assertFalse(any(c.socket=='S-002' for c in plan(p,d)[0]))
+        changes=plan(p,d)[0]
+        self.assertFalse(any(c.kind=='connect' for c in changes))
+        reset=next(c for c in checked_plan(p,d,m,'us',server_check=True)[0]
+                   if c.socket=='S-002' and c.kind=='reset')
+        self.assertTrue(reset.ready,reset.issue)
         del p['characters'][CID]['connectCards']['S-002']
-        reset=next(c for c in checked_plan(p,d,m,'us',server_check=True)[0] if c.socket=='S-002' and c.kind=='reset')
-        self.assertFalse(reset.ready)
+        self.assertEqual(changes,plan(p,d)[0])
     def test_metadata_and_downgrade(self):
         import copy
         m,p,d=fixture()

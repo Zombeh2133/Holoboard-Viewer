@@ -1,4 +1,4 @@
-"""Minimal Windows GUI for Hoshidori JSON single-operation tests."""
+"""Windows GUI for Hoshidori node-only import and account-wide reset."""
 import sys,threading,queue
 from pathlib import Path
 import tkinter as tk
@@ -90,7 +90,7 @@ class App:
         ttk.Label(detail,text='Filled = unlocked now | hollow = locked | gold ring = selected\nSquare = connector socket; diagram uses actual grid coordinates, not game artwork.',wraplength=650).pack(anchor='w',pady=5)
         self.build_materials(materials_tab)
         self.log=tk.Text(root,height=4,state='disabled',wrap='word');self.log.pack(fill='x',padx=10,pady=5)
-        ttk.Label(root,text='Apply all nodes affects unlocks and resets only; connectors remain individually confirmed. Each operation is verified; blocked nodes may remain.',padding=8).pack(fill='x')
+        ttk.Label(root,text='Only nodes are changed. All connectors are manual in game. Each operation is verified; unexpected results stop the batch.',padding=8).pack(fill='x')
         root.after(100,self.poll)
         root.after(250,self.refresh_metadata)
         if getattr(sys,'frozen',False):root.after(700,self.startup_update_check)
@@ -140,13 +140,11 @@ class App:
         change=self.selected_change()
         if change is None:
             self.detail_text.set('Select a change to see its member, effect and location.')
-            cv.create_text(cv.winfo_width()/2,cv.winfo_height()/2,text='Select a node or connector',fill='#aab9ce');return
+            cv.create_text(cv.winfo_width()/2,cv.winfo_height()/2,text='Select a node',fill='#aab9ce');return
         cid,nid=change.character,change.socket
         name=self.meta.name(cid)
-        label={'connect':'Connector change','release':'Unlock','reset':'Reset'}[change.kind]
+        label={'release':'Unlock','reset':'Reset'}[change.kind]
         details=f'{name} ({cid}) — {nid} — {label}\n'+self.meta.details(cid,nid)
-        if change.kind=='connect':
-            details+='\nBefore: '+(self.meta.card_name(change.before) if change.before else 'Empty')+'\nAfter: '+(self.meta.card_name(change.after) if change.after else 'Empty')
         if change.kind=='release' and self.snapshot is not None:
             for name,needed,owned in costs(self.meta,cid,nid,self.snapshot):
                 details+=f'\n{name}: need {needed} / own {owned if owned is not None else "Unknown"}'
@@ -248,16 +246,13 @@ class App:
         strict={ (c.kind,c.character,c.socket):c for c in checked_plan(profile,data,self.meta,region)[0] }
         for i,c in enumerate(self.changes):
             local=strict.get((c.kind,c.character,c.socket))
-            status=c.issue or ('Game validation required — '+local.issue if local and local.issue else 'Ready — server checks apply' if c.kind!='connect' else 'Ready')
-            before=self.meta.card_name(c.before) if c.kind=='connect' and c.before else c.before or 'Empty'
-            after=self.meta.card_name(c.after) if c.kind=='connect' and c.after else c.after or 'Empty'
-            self.table.insert('','end',iid=str(i),values=(self.meta.name(c.character),c.socket,self.meta.effect(c.character,c.socket),{'connect':'Connector','release':'Unlock','reset':'Reset'}[c.kind],before,after,status))
+            status=c.issue or ('Game validation required — '+local.issue if local and local.issue else 'Ready — server checks apply')
+            self.table.insert('','end',iid=str(i),values=(self.meta.name(c.character),c.socket,self.meta.effect(c.character,c.socket),{'release':'Unlock','reset':'Reset'}[c.kind],c.before,c.after,status))
         if self.changes:self.table.selection_set('0');self.table.focus('0')
         self.render_preview()
-        ready=sum(c.ready and c.kind=='connect' for c in self.changes)
-        nodes=sum(c.ready and c.kind!='connect' for c in self.changes)
-        self.status.set(f"{data.get('userProfile',{}).get('name','')} · {uid} · {region.upper()} | {ready} eligible connector changes, {add} node additions and {remove} node removals ({nodes} eligible node operations)")
-        self.note('Compared live state. Unchanged nodes and connectors are omitted.')
+        nodes=sum(c.ready for c in self.changes)
+        self.status.set(f"{data.get('userProfile',{}).get('name','')} · {uid} · {region.upper()} | {add} node additions and {remove} node removals ({nodes} eligible node operations)")
+        self.note('Compared live nodes. Connectors are ignored and must be managed manually in game.')
     def write(self):
         sel=self.table.selection()
         if not sel or not self.validated:return
@@ -265,7 +260,7 @@ class App:
         if not change.ready:return
         profile,region,uid=self.validated
         server_check=self.server_check.get()
-        warning={'connect':'Replace the selected connector.', 'release':'Unlock this node. The server may consume materials and enforce prerequisites.', 'reset':'Reset this node. The server may also reset dependent nodes or affect connectors and resources. Refunds are not guaranteed.'}[change.kind]
+        warning={'release':'Unlock this node. The server may consume materials and enforce prerequisites.', 'reset':'Reset this node regardless of occupied connectors. The game may also remove connectors or dependent nodes; refunds are not guaranteed. Connector setup is manual.'}[change.kind]
         if server_check and change.kind!='connect':
             warning+=' Unverified local paths will be checked by the game; dependent changes are possible.'
         if not messagebox.askyesno('Confirm live '+change.kind,f'Account {uid} ({region.upper()})\n{self.meta.name(change.character)} ({change.character}) / {change.socket}\n{change.before or "Empty"} → {change.after}\n\n{warning}\n\nSend exactly one experimental game RPC? Unofficial access may violate game rules. No automatic retry.'):return
@@ -312,9 +307,9 @@ class App:
         if len(groups)>10:scope+=f'\n… and {len(groups)-10} more members'
         if len(blocked)>8:blockers='\n'.join(blockers.splitlines()[:8])+f'\n… and {len(blocked)-8} more; full details in the log'
         if not messagebox.askyesno('Confirm reset all nodes',
-            f'Account {uid} ({r.upper()})\nReset {total} unlocked nodes on {len(groups)} boards across the ENTIRE ACCOUNT, including members outside the JSON and nodes you intend to unlock again?\n\n{scope}\n\n'
-            'The root, equipped connectors and their inferred supporting paths will be retained. Other eligible nodes will be reset.\n'
-            + ('\nRetained or skipped nodes:\n'+blockers+'\n' if blockers else '')
+            f'Account {uid} ({r.upper()})\nReset ALL {total} unlocked non-root nodes on {len(groups)} boards across the ENTIRE ACCOUNT, including members outside the JSON and nodes you intend to unlock again?\n\n{scope}\n\n'
+            'Equipped connectors do NOT protect their nodes. ResetNode may detach connectors automatically; the tool never directly removes or installs a connector. Root S-001 cannot be node-reset. Manage remaining connectors manually in game.\n'
+            + ('\nBoards blocked by metadata/region:\n'+blockers+'\n' if blockers else '')
             + '\nRefunds and reset behavior are not guaranteed. Each board is verified; the app stops on unexpected results. No automatic rollback or retry. This does not apply the JSON afterwards.\n\nProceed with the reset?'):
             return
         for g in groups:self.note(f'Reset target: {meta.name(g.character)} — {len(g.nodes)} nodes')
@@ -337,7 +332,7 @@ class App:
         unlocks=sum(c.kind=='release' for c in approved);resets=len(approved)-unlocks
         if not messagebox.askyesno('Confirm all node changes',
             f'Account {uid} ({r.upper()})\n\n{unlocks} unlocks and {resets} resets across the uploaded preset.\n'
-            'Connector changes are NOT included; occupied sockets and their supporting paths are skipped. Materials may be consumed. Refunds are not guaranteed.\n' +
+            'Only node changes are sent; occupied connector sockets are NOT protected. Connectors are manual. The game may automatically detach cards when resetting a node. Materials may be consumed; refunds are not guaranteed.\n' +
             ('Uncertain paths will be validated by the game. Dependent changes are possible.\n' if server_check else '') +
             'The app will recheck eligibility after each operation, stop on uncertain results, and leave blocked nodes unapplied. This is not an atomic transaction.\n\nProceed with these node changes?'):
             return

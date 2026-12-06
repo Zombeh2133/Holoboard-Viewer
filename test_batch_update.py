@@ -5,7 +5,7 @@ import tempfile
 import unittest
 from pathlib import Path
 from unittest.mock import patch
-from board_import import plan, ResetGroup, rpc_request
+from board_import import Change, plan, ResetGroup, rpc_request
 from board_checks import checked_plan
 from board_batch import apply_nodes, reset_plan, reset_all_nodes
 from app_update import parse_manifest,download
@@ -61,18 +61,19 @@ class BatchTests(unittest.TestCase):
         p['characters'][CID]['connectCards']['S-001']=A
         d['userCardList']=[]
         self.assertEqual(plan(p,d)[0],[])
-    def test_connector_block_does_not_stop_eligible_node_changes(self):
+    def test_connector_maps_ignored_and_occupied_node_reset_planned(self):
         m,p,d=self.setup_case()
         board=d['userCharacterSkillTreeList'][0]
         board['releasedSkillTreeNodeGroupIds'].append('S-002')
         board['connectedSkillTreeNodeGroupIds'].append('S-002')
         board['connectedSkillTreeNodeCardIds'].append(B)
-        result,calls=self.run_batch(m,p,d)
-        self.assertEqual([c.socket for c in calls],['B-002','B-003'])
-        self.assertEqual(result.applied,2)
-        self.assertFalse(result.uncertain)
-        self.assertIn('skipped',result.reason)
-        self.assertIn('S-002',result.data['userCharacterSkillTreeList'][0]['releasedSkillTreeNodeGroupIds'])
+        changes=plan(p,d)[0]
+        self.assertEqual({(c.socket,c.kind) for c in changes},
+                         {('B-002','release'),('B-003','release'),('S-002','reset')})
+        self.assertTrue(next(c for c in checked_plan(p,d,m,'us',server_check=True)[0]
+                             if c.socket=='S-002').ready)
+        p['characters'][CID]['connectCards']={'S-002':B}
+        self.assertEqual(changes,plan(p,d)[0])
 
     def test_insufficient_balance(self):
         m,p,d=self.setup_case()
@@ -121,8 +122,8 @@ class ResetAllTests(unittest.TestCase):
         b['releasedSkillTreeNodeGroupIds'].append('S-002')
         groups,blocked=reset_plan(p,d,m,'us')
         self.assertEqual(len(groups),2)
-        self.assertIn('S-002',blocked[CID])
-        self.assertNotIn('S-002',groups[0].nodes)
+        self.assertEqual(blocked,{})
+        self.assertIn('S-002',groups[0].nodes)
         self.assertIn('B-002',groups[0].nodes)
         b['connectedSkillTreeNodeGroupIds'].pop()
         b['connectedSkillTreeNodeCardIds'].pop()
@@ -151,17 +152,44 @@ class ResetAllTests(unittest.TestCase):
         self.assertTrue(result.uncertain)
         self.assertEqual(len(calls),1)
 
-    def test_keep_connector_support_and_reset_other_members(self):
-        from board_checks import connector_keep_nodes
-        pos={'S-001':(0,0),'B-001':(1,0),'B-002':(2,0),'S-002':(3,0),
-             'R-001':(0,1),'R-002':(0,2)}
-        keep=connector_keep_nodes(pos,set(pos),{'S-002':B})
-        self.assertEqual(keep,{'S-001','B-001','B-002','S-002'})
-        self.assertNotIn('R-001',keep)
-        # Disconnected inferred component still cannot block an unrelated arm.
-        keep=connector_keep_nodes(pos,{'B-002','S-002','R-001'},{'S-002':B})
-        self.assertIn('B-002',keep)
-        self.assertNotIn('R-001',keep)
+    def test_reset_can_detach_occupied_connector_without_connector_rpc(self):
+        m,p,d=self.setup_case()
+        b=d['userCharacterSkillTreeList'][0]
+        b['releasedSkillTreeNodeGroupIds'].append('S-002')
+        b['connectedSkillTreeNodeGroupIds'].append('S-002')
+        b['connectedSkillTreeNodeCardIds'].append(B)
+        groups,blocked=reset_plan(p,d,m,'us')
+        self.assertEqual(blocked,{})
+        self.assertIn('S-002',groups[0].nodes)
+        state=copy.deepcopy(d)
+        calls=[]
+        def modify(group):
+            calls.append(group)
+            board=next(b for b in state['userCharacterSkillTreeList'] if b['characterId']==group.character)
+            board['releasedSkillTreeNodeGroupIds']=[n for n in board['releasedSkillTreeNodeGroupIds'] if n not in group.nodes]
+            if group.character==CID:
+                index=board['connectedSkillTreeNodeGroupIds'].index('S-002')
+                board['connectedSkillTreeNodeGroupIds'].pop(index)
+                board['connectedSkillTreeNodeCardIds'].pop(index)
+        result=reset_all_nodes(p,d,m,'us','test',groups,lambda:copy.deepcopy(state),modify)
+        self.assertFalse(result.uncertain,result.reason)
+        self.assertEqual(len(calls),2)
+        self.assertEqual(result.applied,7)
+        self.assertEqual(state['userCharacterSkillTreeList'][0]['connectedSkillTreeNodeCardIds'],[A])
+        self.assertIn('manually',result.reason)
+
+    def test_reset_unrelated_card_removal_is_uncertain(self):
+        m,p,d=self.setup_case()
+        groups,_=reset_plan(p,d,m,'us')
+        state=copy.deepcopy(d)
+        def modify(group):
+            board=state['userCharacterSkillTreeList'][0]
+            board['releasedSkillTreeNodeGroupIds']=['S-001']
+            board['connectedSkillTreeNodeGroupIds']=[]
+            board['connectedSkillTreeNodeCardIds']=[]
+        result=reset_all_nodes(p,d,m,'us','test',groups,lambda:copy.deepcopy(state),modify)
+        self.assertTrue(result.uncertain)
+        self.assertEqual(result.applied,0)
 
     def test_bulk_encoding(self):
         class Codec:
@@ -172,6 +200,8 @@ class ResetAllTests(unittest.TestCase):
         for nodes in ((),('S-001',),('B-001','B-001')):
             with self.assertRaises(ValueError):
                 rpc_request(ResetGroup(CID,nodes),Codec)
+        with self.assertRaises(ValueError):
+            rpc_request(Change(CID,'S-002','','card-00012-4-cmmn-0000-00',kind='connect'),Codec)
 
 class UpdateTests(unittest.TestCase):
     def manifest(self,blob=b'MZexample'):
