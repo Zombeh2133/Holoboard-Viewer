@@ -95,27 +95,28 @@ def preflight(change,meta,data,region,*,server_check=False):
             if not server_check and (not root_before <= root_after or split):
                 issue='Reset may disconnect dependent nodes'
         elif change.kind=='release':
-            if not server_check and nid not in reachable(pos,active|{nid}):
+            # Hard requirements are checked before inferred geometry so a missing
+            # path never hides a real resource, level or metadata blocker.
+            level=level_for(meta,data)
+            groups=row[6] if len(row)>6 else ([row[5]] if row[5] else [])
+            for group in groups:
+                conditions=meta.data.get('conditions',{}).get(group,[])
+                if not conditions:
+                    issue='Unknown node requirement: '+group;break
+                for condition in conditions:
+                    if condition.get('type')!='CONDITION_TYPE_PLAYER_LEVEL' or condition.get('minMaxType')!='CONDITION_MIN_MAX_TYPE_MIN':
+                        issue='Unsupported node requirement';break
+                    if level is None or level<int(condition['min']):
+                        issue='Requires player level '+str(condition['min']);break
+                if issue:break
+            if not issue:
+                for name,needed,available in costs(meta,cid,nid,data):
+                    if available is None:
+                        issue='Balance unavailable: '+name;break
+                    if available<needed:
+                        issue=f'Insufficient {name}: {available}/{needed}';break
+            if not issue and not server_check and nid not in reachable(pos,active|{nid}):
                 issue='Unlock requires a connected neighboring node'
-            else:
-                level=level_for(meta,data)
-                groups=row[6] if len(row)>6 else ([row[5]] if row[5] else [])
-                for group in groups:
-                    conditions=meta.data.get('conditions',{}).get(group,[])
-                    if not conditions:
-                        issue='Unknown node requirement: '+group;break
-                    for condition in conditions:
-                        if condition.get('type')!='CONDITION_TYPE_PLAYER_LEVEL' or condition.get('minMaxType')!='CONDITION_MIN_MAX_TYPE_MIN':
-                            issue='Unsupported node requirement';break
-                        if level is None or level<int(condition['min']):
-                            issue='Requires player level '+str(condition['min']);break
-                    if issue:break
-                if not issue:
-                    for name,needed,available in costs(meta,cid,nid,data):
-                        if available is None:
-                            issue='Balance unavailable: '+name;break
-                        if available<needed:
-                            issue=f'Insufficient {name}: {available}/{needed}';break
     return replace(change,issue=issue) if issue else change
 
 def checked_plan(profile,data,meta,region,*,server_check=False):

@@ -8,6 +8,7 @@ from board_metadata import Metadata,COLORS
 from board_batch import apply_nodes,node_changes,reset_plan,reset_all_nodes
 from app_update import VERSION,check as check_app_update,install as install_app_update
 from board_checks import decode_balances,checked_plan,preflight,costs,level_for
+from board_paths import suggest_bridges,describe_path_gap,blocked_report
 from metadata_refresh import load_cached,refresh
 
 ROOT=Path(__file__).resolve().parent
@@ -60,6 +61,9 @@ class App:
         self.server_check=tk.BooleanVar(value=False)
         self.server_check_button=ttk.Checkbutton(actions,text='Let game validate uncertain paths',variable=self.server_check,command=self.change_path_mode)
         self.server_check_button.pack(side='left',padx=5)
+        self.bridge_mode=tk.BooleanVar(value=False)
+        self.bridge_button=ttk.Checkbutton(actions,text='Add missing path nodes',variable=self.bridge_mode,command=self.buttons)
+        self.bridge_button.pack(side='left',padx=5)
         self.update_button=ttk.Button(actions,text='Check for updates',command=self.check_updates);self.update_button.pack(side='right',padx=5)
         ttk.Label(actions,text='v'+VERSION).pack(side='right',padx=5)
         root.protocol('WM_DELETE_WINDOW',self.on_close)
@@ -79,6 +83,8 @@ class App:
         sx=ttk.Scrollbar(table_frame,orient='horizontal',command=self.table.xview);sx.grid(row=1,column=0,sticky='ew')
         self.table.configure(yscrollcommand=sy.set,xscrollcommand=sx.set)
         self.table.bind('<<TreeviewSelect>>',self.on_select)
+        self.copy_report_button=ttk.Button(changes_tab,text='Copy blocked node report',command=self.copy_blocked_report,state='disabled')
+        self.copy_report_button.pack(anchor='e',padx=12,pady=2)
         preview=ttk.LabelFrame(changes_tab,text='Selected node — location reference',padding=8);preview.pack(fill='x',padx=10,pady=5)
         self.canvas=tk.Canvas(preview,width=490,height=300,bg='#172235',highlightthickness=0);self.canvas.pack(side='left',padx=(0,12))
         self.canvas.bind('<Configure>',lambda _:self.render_preview())
@@ -148,7 +154,12 @@ class App:
         if change.kind=='release' and self.snapshot is not None:
             for name,needed,owned in costs(self.meta,cid,nid,self.snapshot):
                 details+=f'\n{name}: need {needed} / own {owned if owned is not None else "Unknown"}'
-        if change.issue:details+='\nBlocked: '+change.issue
+        if change.issue:
+            details+='\nBlocked: '+change.issue
+        if self.snapshot is not None and self.compare_profile is not None and change.kind=='release':
+            local,_,_=checked_plan(self.compare_profile,self.snapshot,self.meta,self.region.get())
+            if any(row.character==cid and row.socket==nid and row.issue=='Unlock requires a connected neighboring node' for row in local):
+                details+='\nLocal grid hint: '+describe_path_gap(self.compare_profile,self.snapshot,self.meta,cid,nid)
         self.detail_text.set(details)
         positions=self.meta.positions(cid)
         if nid not in positions:
@@ -190,12 +201,27 @@ class App:
         change=self.selected_change()
         ok=not self.busy and self.validated is not None and change is not None and change.ready
         self.apply.configure(state='normal' if ok else 'disabled')
-        all_ok=not self.busy and self.validated is not None and any(c.ready for c in node_changes(self.changes))
+        all_ok=(not self.busy and self.validated is not None and (any(c.ready for c in node_changes(self.changes)) or (self.bridge_mode.get() and any(c.kind=='release' for c in node_changes(self.changes)))))
         self.apply_all.configure(state='normal' if all_ok else 'disabled')
         self.reset_all.configure(state='normal' if not self.busy and self.validated is not None and self.snapshot is not None else 'disabled')
         self.cancel_button.configure(state='normal' if self.batch_running and not self.cancel_batch.is_set() else 'disabled')
         self.update_button.configure(state='disabled' if self.busy else 'normal')
         self.server_check_button.configure(state='disabled' if self.busy else 'normal')
+        self.bridge_button.configure(state='disabled' if self.busy else 'normal')
+        self.copy_report_button.configure(state='normal' if self.snapshot is not None and self.compare_profile is not None and not self.busy else 'disabled')
+    def copy_blocked_report(self):
+        if self.snapshot is None or self.compare_profile is None:return
+        strict,_,_=checked_plan(self.compare_profile,self.snapshot,self.meta,self.region.get())
+        lines,counts=blocked_report(self.compare_profile,self.snapshot,self.meta,strict)
+        if not lines:
+            messagebox.showinfo('Blocked node report','No blocked node differences in this comparison.')
+            return
+        header=f"Holoboard Viewer v{VERSION} — {len(lines)} blocked nodes\n"
+        header+=f"Inferred path gaps: {counts['missing_path']}; uncertain paths: {counts['waiting_or_uncertain']}; other blockers: {counts['other']}\n"
+        report=header+'\n'.join(lines)
+        self.root.clipboard_clear();self.root.clipboard_append(report)
+        self.note(f'Copied {len(lines)} blocked node details to clipboard.')
+        messagebox.showinfo('Blocked node report',f'Copied {len(lines)} blocked nodes with member IDs, node IDs and possible missing paths.')
     def change_path_mode(self):
         if self.server_check.get() and not messagebox.askyesno('Uncertain board paths',
             'Board coordinates are not an authoritative dependency graph. This option lets the game decide uncertain node paths. A reset could affect dependent nodes or materials. Every write is verified; the app stops on a rejection, unexpected change or uncertain result. Nothing is automatically rolled back. Enable this option?'):
@@ -247,6 +273,9 @@ class App:
         for i,c in enumerate(self.changes):
             local=strict.get((c.kind,c.character,c.socket))
             status=c.issue or ('Game validation required — '+local.issue if local and local.issue else 'Ready — server checks apply')
+            if c.kind=='release' and local and local.issue=='Unlock requires a connected neighboring node':
+                hint=describe_path_gap(profile,data,self.meta,c.character,c.socket)
+                status=('Game check: ' if self.server_check.get() and c.ready else '')+hint
             self.table.insert('','end',iid=str(i),values=(self.meta.name(c.character),c.socket,self.meta.effect(c.character,c.socket),{'release':'Unlock','reset':'Reset'}[c.kind],c.before,c.after,status))
         if self.changes:self.table.selection_set('0');self.table.focus('0')
         self.render_preview()
@@ -325,26 +354,55 @@ class App:
         self.task(job)
     def write_all(self):
         if self.busy or not self.validated or self.snapshot is None:return
-        approved=node_changes(self.changes)
-        if not any(c.ready for c in approved):return
-        p,r,uid=self.validated
-        server_check=self.server_check.get()
-        unlocks=sum(c.kind=='release' for c in approved);resets=len(approved)-unlocks
-        if not messagebox.askyesno('Confirm all node changes',
-            f'Account {uid} ({r.upper()})\n\n{unlocks} unlocks and {resets} resets across the uploaded preset.\n'
-            'Only node changes are sent; occupied connector sockets are NOT protected. Connectors are manual. The game may automatically detach cards when resetting a node. Materials may be consumed; refunds are not guaranteed.\n' +
-            ('Uncertain paths will be validated by the game. Dependent changes are possible.\n' if server_check else '') +
-            'The app will recheck eligibility after each operation, stop on uncertain results, and leave blocked nodes unapplied. This is not an atomic transaction.\n\nProceed with these node changes?'):
-            return
+        original,region,uid=self.validated
         snapshot=self.snapshot;meta=self.meta
+        server_check=self.server_check.get()
+        profile=original
+        extra={}
+        unresolved={}
+        if self.bridge_mode.get():
+            profile,extra,unresolved=suggest_bridges(original,snapshot,meta)
+        approved=node_changes(checked_plan(profile,snapshot,meta,region,server_check=server_check)[0])
+        if not any(c.ready for c in approved):
+            messagebox.showinfo('No eligible nodes',
+                'No node unlocks or resets are currently eligible. Copy the blocked node report to inspect inferred missing paths, levels or materials. You can optionally enable Add missing path nodes (extra unlocks) or Let game validate uncertain paths.')
+            return
+        unlocks=sum(c.kind=='release' for c in approved)
+        resets=len(approved)-unlocks
+        extra_count=sum(len(nodes) for nodes in extra.values())
+        additions=''
+        if extra_count:
+            examples='\n'.join(
+                f"{meta.name(cid)}: {', '.join(nodes[:8])}"+(f" (+{len(nodes)-8} more)" if len(nodes)>8 else '')
+                for cid,nodes in list(extra.items())[:8])
+            additions=(f'\nEXTRA NODES OUTSIDE THE JSON: {extra_count} inferred path nodes will be kept unlocked.\n'
+                       f'They may consume additional materials/board points. The inferred grid is NOT authoritative.\n'
+                       f'{examples}\n'
+                       'These extras are only added to this session plan; your original JSON is NOT modified. Re-comparing the original JSON later may suggest resetting them.\n')
+        unresolved_note=''
+        if unresolved:
+            unresolved_note='\nUnresolved boards (no inferred bridge plan): '+', '.join(
+                f'{meta.name(cid)} ({reason})' for cid,reason in list(unresolved.items())[:5])+'\n'
+        if not messagebox.askyesno('Confirm all node changes',
+            f'Account {uid} ({region.upper()})\n\n{unlocks} unlocks and {resets} resets across the planned nodes.\n'
+            +additions+unresolved_note+
+            'Only node writes are sent. Connectors are always manual; resetting occupied sockets may detach them automatically.\n'
+            'Board coordinates are an estimate, and the game can reject an inferred path. Materials may be consumed. Refunds are not guaranteed.\n'
+            + ('Uncertain paths will be checked by the game.\n' if server_check else '') +
+            'The app verifies each write, stops on unexpected results, and never retries or rolls back an uncertain write.\n\nProceed?'):
+            return
         self.validated=None;self.cancel_batch.clear();self.batch_running=True
-        self.status.set('Rechecking account before batch…')
+        self.status.set('Rechecking account before smart node batch…')
         def job():
             def op(read,modify):
-                return apply_nodes(p,snapshot,meta,r,uid,approved,read,modify,
+                result=apply_nodes(profile,snapshot,meta,region,uid,approved,read,modify,
                     self.cancel_batch.is_set,
-                    lambda done,total,c:self.q.put(('progress',f'{done}/{total} verified — {c.kind} {meta.name(c.character)} {c.socket}')), server_check=server_check)
-            return ('batch',p,r,with_account(r,op))
+                    lambda done,total,c:self.q.put(('progress',f'{done}/{total} verified — {c.kind} {meta.name(c.character)} {c.socket}')),
+                    server_check=server_check)
+                if extra_count:
+                    result.reason+=f' {extra_count} inferred bridge nodes were in this session plan only; update the original JSON before re-applying.'
+                return result
+            return ('batch',profile,region,with_account(region,op))
         self.task(job)
     def startup_update_check(self):
         if self.busy:self.root.after(1000,self.startup_update_check);return
