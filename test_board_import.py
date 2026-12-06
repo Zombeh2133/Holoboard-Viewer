@@ -17,34 +17,38 @@ class Tests(unittest.TestCase):
             f.write_text('{"format":"holodori-node-profiles","version":1,"version":2}')
             with self.assertRaises(ValueError):load_profiles(f)
     def test_diff_and_revalidation(self):
-        p,d=fixture();changes,a,r=plan(p,d);self.assertEqual((a,r),(0,0));self.assertTrue(changes[0].ready)
-        self.assertEqual(confirm_single(p,d,'TEST',changes[0]),changes[0])
-        with self.assertRaises(ValueError):confirm_single(p,d,'OTHER',changes[0])
-        d['userCharacterSkillTreeList'][0]['connectedSkillTreeNodeCardIds']=[B]
-        self.assertEqual(plan(p,d)[0],[])
-        with self.assertRaises(ValueError):confirm_single(p,d,'TEST',changes[0])
-    def test_alias_and_unowned(self):
+        p,d=fixture()
+        self.assertEqual(plan(p,d),([],0,0))
+        p['characters'][CID]['selectedNodeIds']=['G-002']
+        changes,a,r=plan(p,d)
+        self.assertEqual((a,r),(1,1))
+        change=next(c for c in changes if c.kind=='release')
+        self.assertEqual(confirm_single(p,d,'TEST',change),change)
+        with self.assertRaises(ValueError):confirm_single(p,d,'OTHER',change)
+        d['userCharacterSkillTreeList'][0]['releasedSkillTreeNodeGroupIds'].append('G-002')
+        with self.assertRaises(ValueError):confirm_single(p,d,'TEST',change)
+    def test_connector_alias_and_ownership_ignored(self):
         p,d=fixture();p['characters'][CID]['connectCards']['S-001']='card-unknown-alias'
-        self.assertFalse(plan(p,d)[0][0].ready)
-        p,d=fixture();d['userCardList'].pop();self.assertFalse(plan(p,d)[0][0].ready)
-    def test_known_summer_alias(self):
+        self.assertEqual(plan(p,d),([],0,0))
+        d['userCardList']=[]
+        self.assertEqual(plan(p,d),([],0,0))
+    def test_known_summer_alias_is_not_a_node_target(self):
         from board_import import CARD_ALIASES
         for alias,actual in CARD_ALIASES.items():
             p,d=fixture();p['characters'][CID]['connectCards']['S-001']=alias
             d['userCardList'].append({'cardId':actual})
             d['userCharacterSkillTreeList'][0]['connectedSkillTreeNodeCardIds']=[actual]
-            self.assertEqual(plan(p,d)[0],[])
+            self.assertEqual(plan(p,d),([],0,0))
             d['userCharacterSkillTreeList'][0]['connectedSkillTreeNodeCardIds']=[A]
-            self.assertEqual(plan(p,d)[0][0].after,actual)
-            self.assertTrue(plan(p,d)[0][0].ready)
-            d['userCardList'].pop()
-            self.assertFalse(plan(p,d)[0][0].ready)
-    def test_omission_not_removal(self):
+            self.assertEqual(plan(p,d),([],0,0))
+    def test_omitted_connector_map_is_ignored(self):
         p,d=fixture();p['characters'][CID]['connectCards']={}
-        self.assertFalse(plan(p,d)[0][0].ready)
-    def test_card_elsewhere(self):
+        self.assertEqual(plan(p,d),([],0,0))
+        del p['characters'][CID]['connectCards']
+        self.assertEqual(plan(p,d),([],0,0))
+    def test_card_elsewhere_does_not_block_node_plan(self):
         p,d=fixture();d['userCharacterSkillTreeList'].append({'characterId':'chr-00002','releasedSkillTreeNodeGroupIds':[],'connectedSkillTreeNodeGroupIds':['S-001'],'connectedSkillTreeNodeCardIds':[B]})
-        self.assertFalse(plan(p,d)[0][0].ready)
+        self.assertEqual(plan(p,d),([],0,0))
     def test_node_operations(self):
         p,d=fixture();p['characters'][CID]['selectedNodeIds']=['G-002']
         changes,a,r=plan(p,d);self.assertEqual((a,r),(1,1))
@@ -52,12 +56,14 @@ class Tests(unittest.TestCase):
         self.assertEqual(nodes['release'].socket,'G-002');self.assertEqual(nodes['reset'].socket,'G-001')
         self.assertTrue(all(c.ready for c in nodes.values()))
         self.assertEqual(confirm_single(p,d,'TEST',nodes['reset']),nodes['reset'])
-    def test_socket_reset_blocked(self):
+    def test_occupied_socket_can_be_node_reset(self):
         p,d=fixture();board=d['userCharacterSkillTreeList'][0]
         board['releasedSkillTreeNodeGroupIds'].append('S-002')
         board['connectedSkillTreeNodeGroupIds'].append('S-002');board['connectedSkillTreeNodeCardIds'].append(B)
         changes,_,_=plan(p,d)
-        self.assertFalse(next(c for c in changes if c.kind=='reset').ready)
+        reset=next(c for c in changes if c.kind=='reset')
+        self.assertEqual(reset.socket,'S-002')
+        self.assertTrue(reset.ready)
     def test_rpc_and_verification(self):
         import copy
         from board_import import rpc_request,verify_change
