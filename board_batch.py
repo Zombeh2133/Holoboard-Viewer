@@ -266,13 +266,7 @@ def apply_nodes(profile, snapshot, meta, region, uid, approved, read, modify,
     reason=('All confirmed node changes verified using connected route batches.'
             if auto_routes else
             'All confirmed node changes verified in bounded RPC batches.')
-    if extra_route_nodes:
-        count=sum(len(nodes) for nodes in extra_route_nodes.values())
-        reason+=(f' Game-selected paths unlocked {count} extra node(s) '
-                 'outside the JSON. They are retained for this session '
-                 'only; re-export your preset to preserve them.')
-    return BatchResult(data,applied,total,reason,
-                       profile=working_profile if later_node_probe else None)
+    return BatchResult(data,applied,total,reason)
 
 
 def reset_plan(profile, data, meta, region):
