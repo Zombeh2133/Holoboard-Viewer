@@ -90,7 +90,7 @@ def suggest_bridges(profile, data, meta):
             continue
         extras=tuple(sorted(result-selected-{'S-001'},key=distance))
         if extras:
-            board['selectedNodeIds']=sorted(result)
+            board['selectedNodeIds']=sorted(result-{'S-001'})
             additions[cid]=extras
     return augmented,additions,unresolved
 
