@@ -73,7 +73,8 @@ def suggest_bridges(profile, data, meta):
         if 'S-001' not in graph or any(n not in graph for n in selected):
             unresolved[cid]='Incomplete or ambiguous grid / master data'
             continue
-        released,_=boards[cid]
+        released,cards=boards[cid]
+        active=set(released)|set(cards)
         result=set(selected)
         def distance(node):
             sx,sy=positions['S-001'];x,y=positions[node]
@@ -81,7 +82,7 @@ def suggest_bridges(profile, data, meta):
         for target in sorted(selected,key=distance):
             # Prefer paths through selected or currently unlocked nodes; any
             # extra nodes on a chosen path become explicit session targets.
-            path=_route(graph,result|released,target)
+            path=_route(graph,result|active,target)
             if not path:
                 unresolved[cid]='No inferred route to '+target
                 break
@@ -101,10 +102,11 @@ def describe_path_gap(profile,data,meta,cid,nid):
     if cid not in boards or cid not in profile['characters']:
         return 'No live board or preset for member'
     selected=desired_nodes(profile['characters'][cid])
-    released,_=boards[cid]
+    released,cards=boards[cid]
+    active=set(released)|set(cards)
     positions=meta.positions(cid)
     graph=_graph(positions,{n for n in positions if meta.node(cid,n)})
-    path=_route(graph,selected|released,nid)
+    path=_route(graph,selected|active,nid)
     if not path:
         return 'No inferred route from root; game validation or metadata review needed'
     missing=[n for n in path if n not in selected and n!='S-001']
@@ -112,7 +114,7 @@ def describe_path_gap(profile,data,meta,cid,nid):
         detail=', '.join(missing[:4])
         if len(missing)>4:detail+=f' (+{len(missing)-4} more)'
         return 'Possible path nodes missing from preset: '+detail+' (grid inference)'
-    waiting=[n for n in path if n in selected and n not in released and n!=nid]
+    waiting=[n for n in path if n in selected and n not in active and n!=nid]
     if waiting:
         return 'Waiting for other selected nodes: '+', '.join(waiting[:4])+' (grid inference)'
     return 'Inferred path differs from game; try optional game validation'
