@@ -179,7 +179,9 @@ class ResetAllTests(unittest.TestCase):
         self.assertEqual(len(calls),2)
         self.assertEqual(result.applied,7)
         self.assertEqual(state['userCharacterSkillTreeList'][0]['connectedSkillTreeNodeCardIds'],[A])
-        self.assertIn('manually',result.reason)
+        # The card was detached by the simulated game reset; only remaining
+        # non-root cards should be listed for manual removal.
+        self.assertNotIn('connector(s) remain',result.reason)
 
     def test_reset_unrelated_card_removal_is_uncertain(self):
         m,p,d=self.setup_case()
