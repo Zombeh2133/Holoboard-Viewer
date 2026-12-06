@@ -156,6 +156,8 @@ class App:
                 details+=f'\n{name}: need {needed} / own {owned if owned is not None else "Unknown"}'
         if change.issue:
             details+='\nBlocked: '+change.issue
+        if nid.startswith('S-') and nid!='S-001':
+            details+='\nConnector socket unlock/reset only. Card placement and removal remain manual in game.'
         if self.snapshot is not None and self.compare_profile is not None and change.kind=='release':
             local,_,_=checked_plan(self.compare_profile,self.snapshot,self.meta,self.region.get())
             if any(row.character==cid and row.socket==nid and row.issue=='Unlock requires a connected neighboring node' for row in local):
@@ -280,8 +282,9 @@ class App:
         if self.changes:self.table.selection_set('0');self.table.focus('0')
         self.render_preview()
         nodes=sum(c.ready for c in self.changes)
-        self.status.set(f"{data.get('userProfile',{}).get('name','')} · {uid} · {region.upper()} | {add} node additions and {remove} node removals ({nodes} eligible node operations)")
-        self.note('Compared live nodes. Connectors are ignored and must be managed manually in game.')
+        sockets=sum(c.ready and c.kind=='release' and c.socket.startswith('S-') for c in self.changes)
+        self.status.set(f"{data.get('userProfile',{}).get('name','')} · {uid} · {region.upper()} | {add} node additions (including {sockets} eligible connector sockets), {remove} node removals ({nodes} eligible node operations)")
+        self.note('Compared live nodes, including connector sockets required by JSON. Cards are never installed or removed.')
     def write(self):
         sel=self.table.selection()
         if not sel or not self.validated:return
@@ -290,6 +293,8 @@ class App:
         profile,region,uid=self.validated
         server_check=self.server_check.get()
         warning={'release':'Unlock this node. The server may consume materials and enforce prerequisites.', 'reset':'Reset this node regardless of occupied connectors. The game may also remove connectors or dependent nodes; refunds are not guaranteed. Connector setup is manual.'}[change.kind]
+        if change.kind=='release' and change.socket.startswith('S-'):
+            warning+=' This unlocks the connector socket node ONLY. No card is assigned.'
         if server_check and change.kind!='connect':
             warning+=' Unverified local paths will be checked by the game; dependent changes are possible.'
         if not messagebox.askyesno('Confirm live '+change.kind,f'Account {uid} ({region.upper()})\n{self.meta.name(change.character)} ({change.character}) / {change.socket}\n{change.before or "Empty"} → {change.after}\n\n{warning}\n\nSend exactly one experimental game RPC? Unofficial access may violate game rules. No automatic retry.'):return
