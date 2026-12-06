@@ -62,17 +62,23 @@ def live_state(data):
     return uid,owned,boards
 
 def desired_nodes(board):
-    # Connector placements are manual. The preset's node list is the sole source of truth.
-    return set(board['selectedNodeIds']) - {'S-001'}
+    """Node-only targets, including the unlocked sockets requested by the JSON.
+
+    The connectCards map authorizes unlocking its socket but NEVER placing
+    the mapped card. The central S-001 socket is immutable.
+    """
+    sockets=set(board.get('connectCards', {})) & (SOCKETS-{'S-001'})
+    return (set(board['selectedNodeIds']) | sockets) - {'S-001'}
 
 def plan(profile,data):
     uid,owned,boards=live_state(data)
     desired=profile['characters'];changes=[];node_add=node_remove=0
     for cid,b in desired.items():
-        live=boards.get(cid);released,_=live if live is not None else (set(),{})
+        live=boards.get(cid);released,current=live if live is not None else (set(),{})
         target=desired_nodes(b)
-        # Compare unlocked nodes only. Ignore connected cards and JSON connector maps.
-        existing=released-{'S-001'}
+        # An equipped socket is already active even when the exporter omits
+        # its ID from releasedSkillTreeNodeGroupIds.
+        existing=(released | set(current)) - {'S-001'}
         additions=target-existing;removals=existing-target
         node_add+=len(additions);node_remove+=len(removals)
         for n in sorted(additions):
