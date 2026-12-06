@@ -69,12 +69,12 @@ class App:
         self.bridge_button=ttk.Checkbutton(actions,text='Add missing path nodes',variable=self.bridge_mode,command=self.buttons)
         self.bridge_button.pack(side='left',padx=5)
         route_actions=ttk.Frame(root,padding=(10,0));route_actions.pack(fill='x')
-        self.auto_routes=tk.BooleanVar(value=True)
+        self.auto_routes=tk.BooleanVar(value=False)
         self.auto_routes_button=ttk.Checkbutton(
-            route_actions,text='Use game auto-route to distant nodes (fewer RPCs)',
+            route_actions,text='Prioritize connected route batches (experimental)',
             variable=self.auto_routes,command=self.change_auto_route)
         self.auto_routes_button.pack(side='left',padx=5)
-        ttk.Label(route_actions,text='The game may automatically purchase additional route nodes. Each response is checked.',
+        ttk.Label(route_actions,text='Send full connected node lists; no isolated distant-node requests.',
                   wraplength=850).pack(side='left',padx=8)
         self.update_button=ttk.Button(actions,text='Check for updates',command=self.check_updates);self.update_button.pack(side='right',padx=5)
         ttk.Label(actions,text='v'+VERSION).pack(side='right',padx=5)
@@ -224,7 +224,7 @@ class App:
         self.cancel_button.configure(state='normal' if self.batch_running and not self.cancel_batch.is_set() else 'disabled')
         self.update_button.configure(state='disabled' if self.busy else 'normal')
         self.server_check_button.configure(state='disabled' if self.busy else 'normal')
-        self.bridge_button.configure(state='disabled' if self.busy or self.auto_routes.get() else 'normal')
+        self.bridge_button.configure(state='disabled' if self.busy else 'normal')
         self.auto_routes_button.configure(state='disabled' if self.busy else 'normal')
         self.batch_combo.configure(state='disabled' if self.busy else 'readonly')
         self.copy_report_button.configure(state='normal' if self.snapshot is not None and self.compare_profile is not None and not self.busy else 'disabled')
@@ -243,7 +243,7 @@ class App:
         messagebox.showinfo('Blocked node report',f'Copied {len(lines)} blocked nodes with member IDs, node IDs and possible missing paths.')
     def change_auto_route(self):
         if self.auto_routes.get():
-            self.note('Game auto-route mode: Apply All requests distant endpoints first and may purchase extra path nodes. No extra card placements.')
+            self.note('Route-batch mode: Apply All groups connected nodes in one ReleaseNode RPC; no unsupported endpoint-only requests.')
         self.buttons()
     def change_path_mode(self):
         if self.server_check.get() and not messagebox.askyesno('Uncertain board paths',
@@ -397,10 +397,10 @@ class App:
         profile=original
         extra={}
         unresolved={}
-        if self.bridge_mode.get() and not auto_routes:
+        if self.bridge_mode.get():
             profile,extra,unresolved=suggest_bridges(original,snapshot,meta)
         approved=node_changes(checked_plan(profile,snapshot,meta,region,
-                                        server_check=server_check or auto_routes)[0])
+                                        server_check=server_check)[0])
         if not any(c.ready for c in approved):
             messagebox.showinfo('No eligible nodes',
                 'No node unlocks or resets are currently eligible. Copy the blocked node report to inspect inferred missing paths, levels or materials. You can optionally enable Add missing path nodes (extra unlocks) or Let game validate uncertain paths.')
@@ -427,14 +427,14 @@ class App:
             'Only node writes are sent. Connectors are always manual; resetting occupied sockets may detach them automatically.\n'
             'Board coordinates are an estimate, and the game can reject an inferred path. Materials may be consumed. Refunds are not guaranteed.\n'
             + ('Uncertain paths will be checked by the game.\n' if server_check else '')
-            + (('AUTO-ROUTE ENABLED: The game selects the cheapest path to a distant endpoint and may automatically unlock MORE nodes than listed in the JSON, spending additional materials/board points. The tool will only keep verified, connected new nodes in the current session; the original JSON is not modified. Re-export if you want to keep those extras. One endpoint/RPC is sent and the live board is checked before planning the next.\n')
+            + (('CONNECTED ROUTE BATCHES: Group up to '+str(batch_size)+' already-approved nodes in root-to-target order and send the complete node list in a ReleaseNode request. The game UI may calculate a cheap route, but the RPC is NOT assumed to auto-purchase unlisted nodes. No extra nodes outside this approved plan are purchased deliberately.\n')
                if auto_routes else
-               (f'Apply All groups up to {batch_size} nodes per ReleaseNode/ResetNode RPC (one Holomem and one operation kind per batch). Each batch is verified after each call.\n'))
+               (f'Apply All groups up to {batch_size} locally eligible nodes per ReleaseNode/ResetNode RPC, with safe connectivity ordering.\n'))
             +f'Resets still use up to {batch_size} nodes per ResetNode RPC.\n'
             'The app stops on unexpected results, and never retries or rolls back an uncertain write.\n\nProceed?'):
             return
         self.validated=None;self.cancel_batch.clear();self.batch_running=True
-        self.status.set('Rechecking account before game auto-route requests…' if auto_routes else
+        self.status.set('Rechecking account before connected route batches…' if auto_routes else
                         f'Rechecking account before node batches (up to {batch_size} nodes/RPC)…')
         def job():
             def op(read,modify):
@@ -535,7 +535,7 @@ def offline_smoke_test(marker):
         assert len(app.tabs.tabs())==2
         assert app.reset_all.cget('text')=='Reset all nodes'
         assert app.batch_combo.get()=='10'
-        assert app.auto_routes.get()
+        assert not app.auto_routes.get()
         assert app.meta.card_name('card-00030-5-uniq-0125-00')!='card-00030-5-uniq-0125-00'
         root.update_idletasks()
     finally:

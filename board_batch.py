@@ -1,7 +1,8 @@
 """Apply a confirmed set of node differences, one verified operation at a time."""
 from dataclasses import dataclass
+import re
 from copy import deepcopy
-from board_import import live_state, desired_nodes, NodeBatch, MAX_NODE_BATCH, verify_batch
+from board_import import live_state, desired_nodes, NodeBatch, MAX_NODE_BATCH, verify_batch, plan
 from board_checks import checked_plan, preflight
 from board_paths import blocked_report, _graph, _route
 
@@ -83,109 +84,81 @@ def _make_batch(profile,data,meta,region,pending,candidates,batch_size):
     return selected
 
 
-def _route_endpoint(profile,data,meta,region,pending):
-    """Select a distant desired target likely to backfill several desired nodes.
+def _route_batch(profile,data,meta,region,pending,batch_size):
+    """Plan a connected root-to-endpoint sequence, not an isolated endpoint.
 
-    Heuristic only: the server, not our grid graph, chooses the cheapest route.
-    Never use a guessed path as the expected actual server result.
+    ReleaseNode accepts repeated node IDs. Include the missing nodes of the
+    selected route in their dependency order, provided each is already in
+    the approved preset and passes local checks on simulated preceding buys.
+    Never silently purchase extra intermediate nodes outside the JSON.
+    This is inferred geometry, not an authoritative cheapest-material route.
     """
-    from board_import import plan
-    changes=checked_plan(profile,data,meta,region,server_check=True)[0]
-    candidates=[c for c in node_changes(changes)
-                if c.kind=='release' and c.ready and key(c) in pending]
-    if not candidates:
-        return None
     _,_,boards=live_state(data)
+    desired={key(c):c for c in node_changes(plan(profile,data)[0]) if key(c) in pending}
     graphs={}
-    ranked=[]
-    for c in candidates:
-        cid=c.character
+    best=None
+    for target in desired.values():
+        if target.kind!='release' or target.character not in boards:
+            continue
+        cid=target.character
+        positions=meta.positions(cid)
         if cid not in graphs:
-            positions=meta.positions(cid)
             graphs[cid]=_graph(positions,{n for n in positions if meta.node(cid,n)})
         graph=graphs[cid]
-        if c.socket not in graph or 'S-001' not in graph:
+        if target.socket not in graph or 'S-001' not in graph:
             continue
-        selected=desired_nodes(profile['characters'][cid])
         released,cards=boards[cid]
-        active=released|set(cards)
-        path=_route(graph,selected|active,c.socket)
-        if not path:
+        active=released|set(cards)|{'S-001'}
+        wanted=desired_nodes(profile['characters'][cid])
+        route=_route(graph,active|wanted,target.socket)
+        if not route:
             continue
-        coverage=sum(('release',cid,n,'Locked','Unlocked') in pending for n in path)
-        # More covered desired nodes means potentially fewer RPCs. Use depth
-        # only to choose between routes of equal coverage.
-        ranked.append((coverage,len(path),cid,c.socket,c))
-    if not ranked:
-        return None
-    return max(ranked,key=lambda p:p[:4])[-1]
+        missing=[n for n in route if n not in active]
+        # An inferred route must not authorize extra materials/node changes.
+        if len(missing)<2 or any(n not in wanted for n in missing):
+            continue
+        hypothetical=deepcopy(data)
+        selected=[]
+        for n in missing[:batch_size]:
+            candidate=desired.get(('release',cid,n,'Locked','Unlocked'))
+            if candidate is None or not preflight(candidate,meta,hypothetical,region).ready:
+                break
+            selected.append(candidate)
+            _simulate_change(hypothetical,candidate,meta)
+        if len(selected)<2:
+            continue
+        # Prefer connected batches reaching their desired endpoint, then
+        # maximize the number of nodes saved per RPC. Never exceed the cap.
+        score=(selected[-1].socket==target.socket,len(selected),len(route))
+        if best is None or score>best[0]:
+            best=(score,selected)
+    return best[1] if best else None
 
 
-def _verify_route_unlock(batch,before,after,meta,profile):
-    """Check all game-created unlocks on a single board, including path nodes.
-
-    The game can purchase intermediate nodes to reach a distant node.
-    Only accept additional known grid nodes reachable along the resulting
-    board's connected root component; never accept unrelated changes.
-    """
-    uid,owned,old=live_state(before)
-    other_uid,other_owned,new=live_state(after)
-    if uid!=other_uid or owned!=other_owned or set(old)!=set(new):
-        return False,set(),set(),'User, inventory, or board list changed'
-    cid=batch.character
-    if batch.kind!='release' or len(batch.nodes)!=1 or cid not in old:
-        return False,set(),set(),'Invalid automatic route request'
-    old_nodes,old_cards=old[cid]
-    new_nodes,new_cards=new[cid]
-    if old_cards!=new_cards or any(new[x]!=old[x] for x in old if x!=cid):
-        return False,set(),set(),'Unrequested connector or other Holomem change'
-    target=batch.nodes[0]
-    added=new_nodes-old_nodes
-    removed=old_nodes-new_nodes
-    if len(added)>60:
-        return False,set(),set(),'Auto-route changed over 60 nodes in one request'
-    if removed or target not in added:
-        return False,set(),set(),'Target not unlocked or previously unlocked nodes were removed'
-    positions=meta.positions(cid)
-    valid={n for n in positions if meta.node(cid,n)}
-    if not added <= valid:
-        return False,set(),set(),'Game unlocked nodes unknown to current metadata'
-    # The geometry is only a conservative sanity check. If the game route
-    # cannot be represented, stop safely and require a fresh comparison.
-    graph=_graph(positions,valid)
-    active=old_nodes|set(old_cards)|{'S-001'}
-    from board_checks import reachable
-    root_component=reachable(positions,active|added)
-    if target not in root_component or not added <= root_component:
-        return False,set(),set(),'Auto-route additions cannot be verified on the known board grid'
-    wanted=desired_nodes(profile['characters'][cid])
-    extra=added-wanted
-    if extra:
-        # Only accept unrequested nodes lying on a root-to-target path
-        # through nodes confirmed active in the actual server response.
-        # The local grid cannot prove the server's chosen material route;
-        # ambiguous or unexpected extra branches require a fresh compare.
-        witness=_route(graph,active|added,target)
-        if not witness or not extra <= set(witness):
-            return False,set(),set(),'Extra nodes were not on a verifiable route to the requested target'
-    return True,added,extra,''
+def _safe_rpc_error(exc):
+    """Expose actionable transport status without leaking tokens or payloads."""
+    name=type(exc).__name__
+    raw=str(exc)
+    status=re.search(r'(?:http[=: ]\s*|status[=: ]\s*)([1-5]\d\d)\b',raw,re.I)
+    grpc=re.search(r'grpc(?:-status|\s+status)?[=: ]\s*(\d{1,2})\b',raw,re.I)
+    details=[]
+    if status:details.append('HTTP '+status.group(1))
+    if grpc:details.append('gRPC '+grpc.group(1))
+    return name+(' ('+', '.join(details)+')' if details else '')
 
 
 def apply_nodes(profile, snapshot, meta, region, uid, approved, read, modify,
                 cancelled=lambda:False, progress=lambda *_:None, *,
                 server_check=False, batch_size=10, auto_routes=False):
-    """Use native batches, or optional target-first game-route unlocks.
+    """Use native multi-node RPC batches; optional route-first ordering.
 
-    Game-route mode sends one distant endpoint at a time; the server may
-    unlock intermediate nodes. Verify each response and skip all newly
-    fulfilled targets. Uncertain writes are never retried.
+    Importantly, the in-game GUI's automatic routing does not prove that the
+    server will resolve a single endpoint in ReleaseNode. Never assume that.
     """
     if type(batch_size) is not int or not 1<=batch_size<=MAX_NODE_BATCH:
         raise ValueError(f'Batch size must be between 1 and {MAX_NODE_BATCH}')
     pending={key(c) for c in node_changes(approved)}
     total=len(pending)
-    working_profile=deepcopy(profile) if auto_routes else profile
-    extras_by_member={}
     data=read()
     if live_state(data)!=live_state(snapshot) or live_state(data)[0]!=uid:
         return BatchResult(data,0,total,'Account, cards or boards changed; compare again.',True)
@@ -194,15 +167,15 @@ def apply_nodes(profile, snapshot, meta, region, uid, approved, read, modify,
     applied=0
     while pending:
         if cancelled():
-            return BatchResult(data,applied,total,'Cancelled between batches.')
-        changes,_,_=checked_plan(working_profile,data,meta,region,
-                                server_check=server_check or auto_routes)
+            return BatchResult(data,applied,total,'Cancelled between verified batches.')
+        changes,_,_=checked_plan(profile,data,meta,region,server_check=server_check)
         actual={key(c):c for c in node_changes(changes)}
         if set(actual)!=pending:
-            return BatchResult(data,applied,total,'Node differences changed unexpectedly; compare again.',True)
+            return BatchResult(data,applied,total,
+                'Node differences changed unexpectedly; compare again.',True)
         ready=[c for c in actual.values() if c.ready]
         if not ready:
-            lines,counts=blocked_report(working_profile,data,meta,actual.values())
+            lines,counts=blocked_report(profile,data,meta,actual.values())
             summary=[]
             if counts['missing_path']:
                 summary.append(f"{counts['missing_path']} have possible missing path nodes in JSON")
@@ -221,65 +194,50 @@ def apply_nodes(profile, snapshot, meta, region, uid, approved, read, modify,
                 reason+=' Example: '+lines[0]
             return BatchResult(data,applied,total,reason)
 
-        # In route mode the game itself chooses and buys the cheapest path
-        # to a distant endpoint. Never send multiple guessed endpoints in one
-        # RPC; verify its actual new nodes before choosing the next one.
-        endpoint=_route_endpoint(working_profile,data,meta,region,pending) if auto_routes else None
-        if endpoint:
-            selected=[endpoint]
-            batch=NodeBatch(endpoint.character,'release',(endpoint.socket,))
+        route=_route_batch(profile,data,meta,region,pending,batch_size) if auto_routes else None
+        if route:
+            selected=route
         else:
             strict=[c for c in ready if preflight(c,meta,data,region).ready]
-            candidates=strict or ready
-            selected=_make_batch(working_profile,data,meta,region,pending,candidates,batch_size)
-            batch=NodeBatch(selected[0].character,selected[0].kind,
-                            tuple(c.socket for c in selected))
+            selected=_make_batch(profile,data,meta,region,pending,strict or ready,batch_size)
+        batch=NodeBatch(selected[0].character,selected[0].kind,
+                        tuple(c.socket for c in selected))
         if cancelled():
-            return BatchResult(data,applied,total,'Cancelled between batches.',profile=working_profile)
+            return BatchResult(data,applied,total,'Cancelled between verified batches.')
+        target=f'{batch.character}: {batch.kind} '+', '.join(batch.nodes[:5])
+        if len(batch.nodes)>5:
+            target+=f' (+{len(batch.nodes)-5} more)'
         try:
             modify(batch)
-            updated=read()
-            if endpoint:
-                ok,added,extra,problem=_verify_route_unlock(
-                    batch,data,updated,meta,working_profile)
-            else:
-                ok,collateral=verify_batch(batch,data,updated)
-                added=set(batch.nodes) if batch.kind=='release' else set()
-                extra=set()
-                problem='Unexpected additional board or connector change' if collateral else ''
-        except Exception:
+        except Exception as exc:
             return BatchResult(data,applied,total,
-                f'Batch of {len(batch.nodes)} {batch.kind} node(s) failed or verification was unavailable; outcome uncertain. Compare again. No automatic retry.',True)
-        if not ok or updated.get('masterVersion')!=data.get('masterVersion'):
+                f'RPC write failed for {target}. {_safe_rpc_error(exc)}. '
+                'No result was verified. The server might have applied changes; '
+                'Compare with game before trying again. No automatic retry.',True)
+        try:
+            updated=read()
+        except Exception as exc:
+            return BatchResult(data,applied,total,
+                f'RPC was sent for {target}, but the verification read failed: '
+                f'{_safe_rpc_error(exc)}. Compare with game; no automatic retry.',True)
+        try:
+            ok,collateral=verify_batch(batch,data,updated)
+        except Exception as exc:
             return BatchResult(updated,applied,total,
-                f'Batch {batch.kind} {batch.character}/{", ".join(batch.nodes)} had an unexpected server result: {problem or "master version changed"}. Stopped; compare again. No automatic retry.',True)
-        if endpoint:
-            cid=batch.character
-            # The server may choose a path not contained in the JSON.
-            # Keep verified extra route nodes in this session so that the
-            # next comparison does not accidentally reset them.
-            if extra:
-                current=set(working_profile['characters'][cid]['selectedNodeIds'])
-                working_profile['characters'][cid]['selectedNodeIds']=sorted(current|extra)
-                extras_by_member.setdefault(cid,set()).update(extra)
-            fulfilled={('release',cid,n,'Locked','Unlocked')
-                       for n in added} & pending
-        else:
-            fulfilled={key(c) for c in selected}
+                f'RPC was sent for {target}, but board verification failed: '
+                f'{_safe_rpc_error(exc)}. Compare with game; no automatic retry.',True)
+        if not ok or collateral or updated.get('masterVersion')!=data.get('masterVersion'):
+            return BatchResult(updated,applied,total,
+                f'Unexpected live board after {target}; stopped. '
+                'Compare with game before continuing. No automatic retry.',True)
         data=updated
-        pending.difference_update(fulfilled)
-        applied+=len(fulfilled)
+        pending.difference_update(key(c) for c in selected)
+        applied+=len(selected)
         progress(applied,total,batch)
-    if extras_by_member:
-        count=sum(len(nodes) for nodes in extras_by_member.values())
-        reason=(f'All confirmed node changes verified. Game auto-routes purchased '
-                f'{count} additional connector/path node(s) not in the JSON; '
-                'kept in this session only. Re-export the preset to retain them.')
-    elif auto_routes:
-        reason='All confirmed node changes verified using game-selected routes and bounded RPC batches.'
-    else:
-        reason='All confirmed node changes verified in bounded RPC batches.'
-    return BatchResult(data,applied,total,reason,profile=working_profile if auto_routes else None)
+    return BatchResult(data,applied,total,
+        'All confirmed node changes verified using connected route batches.'
+        if auto_routes else 'All confirmed node changes verified in bounded RPC batches.')
+
 
 def reset_plan(profile, data, meta, region):
     """Target unlocked nodes and occupied non-root socket IDs account-wide.
