@@ -287,12 +287,16 @@ class App:
             return ('compare',profile,region,data,meta,msg)
         self.task(job)
     def show(self,profile,region,data):
-        uid,_,self.boards=live_state(data);self.changes,add,remove=checked_plan(profile,data,self.meta,region,server_check=self.server_check.get());self.validated=(profile,region,uid)
+        # Preserve already-activated connector sockets needed by the target
+        # branch when displaying the diff; they must not appear as resets
+        # simply because the uploaded JSON omitted their socket IDs.
+        display_profile,missing_sockets_map=suggest_required_socket_unlocks(profile,data,self.meta)
+        uid,_,self.boards=live_state(data);self.changes,add,remove=checked_plan(display_profile,data,self.meta,region,server_check=self.server_check.get());self.validated=(profile,region,uid)
         self.changes=[c for c in self.changes if c.before!=c.after]
         self.snapshot=data;self.compare_profile=profile
         self.render_materials()
         self.table.delete(*self.table.get_children())
-        strict={ (c.kind,c.character,c.socket):c for c in checked_plan(profile,data,self.meta,region)[0] }
+        strict={ (c.kind,c.character,c.socket):c for c in checked_plan(display_profile,data,self.meta,region)[0] }
         for i,c in enumerate(self.changes):
             local=strict.get((c.kind,c.character,c.socket))
             status=c.issue or ('Game validation required — '+local.issue if local and local.issue else 'Ready — server checks apply')
@@ -304,12 +308,11 @@ class App:
         self.render_preview()
         nodes=sum(c.ready for c in self.changes)
         sockets=sum(c.ready and c.kind=='release' and c.socket.startswith('S-') for c in self.changes)
-        _,automatic=suggest_required_socket_unlocks(profile,data,self.meta)
-        missing_sockets=sum(len(nodes) for nodes in automatic.values())
+        missing_sockets=sum(len(nodes) for nodes in missing_sockets_map.values())
         self.status.set(f"{data.get('userProfile',{}).get('name','')} · {uid} · {region.upper()} | {add} JSON node additions, {remove} removals; {missing_sockets} missing mandatory connector socket(s) need in-game activation")
         self.note('Compared live nodes. Connector socket activation via ReleaseNode is unverified; missing sockets require in-game unlock and fresh comparison.')
-        strict_rows=checked_plan(profile,data,self.meta,region)[0]
-        blockers,totals=blocked_report(profile,data,self.meta,strict_rows)
+        strict_rows=checked_plan(display_profile,data,self.meta,region)[0]
+        blockers,totals=blocked_report(display_profile,data,self.meta,strict_rows)
         if totals['missing_path']:
             examples=[line for line in blockers if 'Missing required connector socket' in line]
             if examples:
