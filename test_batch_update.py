@@ -253,7 +253,7 @@ class AutoRouteTests(unittest.TestCase):
 
     def test_outside_json_path_node_is_preserved_in_session_only(self):
         m,p,d=self.setup_case()
-        p['characters'][CID]['selectedNodeIds']=['B-003']
+        p['characters'][CID]['selectedNodeIds']=['B-001','B-003']
         before=copy.deepcopy(p)
         result,calls,_=self.execute(m,p,d)
         self.assertFalse(result.uncertain,result.reason)
@@ -481,14 +481,14 @@ class ResetAllTests(unittest.TestCase):
 
 class UpdateTests(unittest.TestCase):
     def manifest(self,blob=b'MZexample'):
-        return {'format':'holoboard-windows-update-v1','version':'0.3.0',
+        return {'format':'holoboard-windows-update-v1','version':'0.4.0',
             'sha256':hashlib.sha256(blob).hexdigest(),'size':len(blob),'file':'Holoboard-Viewer.exe'}
     def test_manifest(self):
         doc=self.manifest()
         feed='https://example.com/releases/update-manifest.json'
         info=parse_manifest(doc,feed)
         self.assertEqual(info['url'],'https://example.com/releases/Holoboard-Viewer.exe')
-        self.assertIsNone(parse_manifest(doc,feed,'0.3.0'))
+        self.assertIsNone(parse_manifest(doc,feed,'0.4.0'))
         with self.assertRaises(ValueError):parse_manifest(doc,'http://example.com/update-manifest.json')
         with self.assertRaises(ValueError):parse_manifest({**doc,'sha256':'bad'},feed)
         with self.assertRaises(ValueError):parse_manifest({**doc,'file':'https://example.net/payload.exe'},feed)
