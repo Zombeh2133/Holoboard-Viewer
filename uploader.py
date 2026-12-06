@@ -305,16 +305,20 @@ class App:
         groups,blocked=reset_plan(p,snapshot,meta,r)
         blockers='\n'.join(meta.name(cid)+': '+reason for cid,reason in blocked.items())
         if not groups:
-            messagebox.showinfo('Reset all nodes',blockers or 'All selected boards already have no non-root nodes to reset.')
+            messagebox.showinfo('Reset all nodes',blockers or 'All live boards already have no non-root nodes to reset.')
             return
         total=sum(len(g.nodes) for g in groups)
-        scope='\n'.join(f'{meta.name(g.character)}: {len(g.nodes)} nodes' for g in groups)
+        scope='\n'.join(f'{meta.name(g.character)}: {len(g.nodes)} nodes' for g in groups[:10])
+        if len(groups)>10:scope+=f'\n… and {len(groups)-10} more members'
+        if len(blocked)>8:blockers='\n'.join(blockers.splitlines()[:8])+f'\n… and {len(blocked)-8} more; full details in the log'
         if not messagebox.askyesno('Confirm reset all nodes',
-            f'Account {uid} ({r.upper()})\nReset {total} unlocked nodes on {len(groups)} boards in the selected JSON preset, including nodes you intend to unlock again?\n\n{scope}\n\n'
-            'The root and existing connectors will be preserved. Boards with occupied non-root sockets are skipped.\n'
-            + ('\nSkipped boards:\n'+blockers+'\n' if blockers else '')
+            f'Account {uid} ({r.upper()})\nReset {total} unlocked nodes on {len(groups)} boards across the ENTIRE ACCOUNT, including members outside the JSON and nodes you intend to unlock again?\n\n{scope}\n\n'
+            'The root, equipped connectors and their inferred supporting paths will be retained. Other eligible nodes will be reset.\n'
+            + ('\nRetained or skipped nodes:\n'+blockers+'\n' if blockers else '')
             + '\nRefunds and reset behavior are not guaranteed. Each board is verified; the app stops on unexpected results. No automatic rollback or retry. This does not apply the JSON afterwards.\n\nProceed with the reset?'):
             return
+        for g in groups:self.note(f'Reset target: {meta.name(g.character)} — {len(g.nodes)} nodes')
+        for cid,reason in blocked.items():self.note(f'Reset skip: {meta.name(cid)} — {reason}')
         self.validated=None;self.cancel_batch.clear();self.batch_running=True
         self.status.set('Rechecking account before resetting nodes…')
         def job():
@@ -333,7 +337,7 @@ class App:
         unlocks=sum(c.kind=='release' for c in approved);resets=len(approved)-unlocks
         if not messagebox.askyesno('Confirm all node changes',
             f'Account {uid} ({r.upper()})\n\n{unlocks} unlocks and {resets} resets across the uploaded preset.\n'
-            'Connector changes are NOT included. Materials may be consumed. Resets may affect dependent nodes and refunds are not guaranteed.\n' +
+            'Connector changes are NOT included; occupied sockets and their supporting paths are skipped. Materials may be consumed. Refunds are not guaranteed.\n' +
             ('Uncertain paths will be validated by the game. Dependent changes are possible.\n' if server_check else '') +
             'The app will recheck eligibility after each operation, stop on uncertain results, and leave blocked nodes unapplied. This is not an atomic transaction.\n\nProceed with these node changes?'):
             return

@@ -44,6 +44,43 @@ def reachable(positions, active, start='S-001'):
                 seen.add(other);todo.append(other)
     return seen
 
+def connector_keep_nodes(positions, released, cards):
+    """Retain occupied sockets and a known path to each, not entire boards.
+
+    Coordinates are only an inferred graph. If a socket is not reachable
+    from the root, conservatively retain its existing component and sector.
+    """
+    from collections import deque
+    active=set(released)|set(cards)|{'S-001'}
+    lookup={tuple(positions[n]):n for n in active if n in positions}
+    parents={'S-001':None}
+    todo=deque(['S-001'] if 'S-001' in positions else [])
+    while todo:
+        n=todo.popleft();x,y=positions[n]
+        for dx,dy in ((1,0),(-1,0),(0,1),(0,-1)):
+            other=lookup.get((x+dx,y+dy))
+            if other is not None and other not in parents:
+                parents[other]=n;todo.append(other)
+    keep={'S-001'}|set(cards)
+    for socket in sorted(set(cards)-{'S-001'}):
+        if socket in parents:
+            node=socket
+            while node is not None:
+                keep.add(node)
+                node=parents[node]
+        else:
+            keep.update(reachable(positions,active,start=socket))
+            if socket in positions:
+                sx,sy=positions[socket]
+                # Preserve the occupied socket's arm when its path is uncertain.
+                for node in active:
+                    if node not in positions:continue
+                    x,y=positions[node]
+                    if (sx and x*sx>0 and abs(x)>=abs(y)) or (sy and y*sy>0 and abs(y)>=abs(x)):
+                        keep.add(node)
+    return keep
+
+
 def level_for(meta,data):
     exp=data.get('userProfile',{}).get('exp')
     if not isinstance(exp,int):return None
@@ -88,6 +125,14 @@ def preflight(change,meta,data,region,*,server_check=False):
             issue='Live board has unknown coordinates'
         elif change.kind=='reset':
             remaining=active-{nid}
+            if nid in cards:
+                return replace(change,issue='Skipped: occupied connector socket')
+            for socket in set(cards)-{'S-001'}:
+                before=reachable(pos,active,start=socket)
+                after=reachable(pos,remaining,start=socket)
+                if ('S-001' in before and 'S-001' not in after) or (
+                    'S-001' not in before and nid in connector_keep_nodes(pos,released,cards)):
+                    return replace(change,issue='Skipped: protects an equipped connector path')
             # Unrelated pre-existing disconnected components must not block a leaf reset.
             component=reachable(pos,active,start=nid)-{nid}
             root_before=reachable(pos,active)-{nid}
