@@ -122,7 +122,7 @@ class PathTests(unittest.TestCase):
             if change.kind=='release':nodes.append(change.socket)
             else:nodes.remove(change.socket)
         approved=checked_plan(augmented,d,m,'us')[0]
-        result=apply_nodes(augmented,d,m,'us','test',approved,lambda:copy.deepcopy(state),modify)
+        result=apply_nodes(augmented,d,m,'us','test',approved,lambda:copy.deepcopy(state),modify,batch_size=1)
         self.assertFalse(result.uncertain,result.reason)
         self.assertEqual([x.socket for x in calls],['B-002','B-003'])
         self.assertEqual(result.applied,2)
