@@ -142,6 +142,8 @@ def _verify_route_unlock(batch,before,after,meta,profile):
     target=batch.nodes[0]
     added=new_nodes-old_nodes
     removed=old_nodes-new_nodes
+    if len(added)>60:
+        return False,set(),set(),'Auto-route changed over 60 nodes in one request'
     if removed or target not in added:
         return False,set(),set(),'Target not unlocked or previously unlocked nodes were removed'
     positions=meta.positions(cid)
@@ -158,6 +160,14 @@ def _verify_route_unlock(batch,before,after,meta,profile):
         return False,set(),set(),'Auto-route additions cannot be verified on the known board grid'
     wanted=desired_nodes(profile['characters'][cid])
     extra=added-wanted
+    if extra:
+        # Only accept unrequested nodes lying on a root-to-target path
+        # through nodes confirmed active in the actual server response.
+        # The local grid cannot prove the server's chosen material route;
+        # ambiguous or unexpected extra branches require a fresh compare.
+        witness=_route(graph,active|added,target)
+        if not witness or not extra <= set(witness):
+            return False,set(),set(),'Extra nodes were not on a verifiable route to the requested target'
     return True,added,extra,''
 
 
