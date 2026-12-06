@@ -341,7 +341,10 @@ class App:
         sockets=sum(c.ready and c.kind=='release' and c.socket.startswith('S-') for c in self.changes)
         missing_sockets=sum(len(nodes) for nodes in missing_sockets_map.values())
         self.status.set(f"{data.get('userProfile',{}).get('name','')} · {uid} · {region.upper()} | {add} JSON node additions, {remove} removals; {missing_sockets} missing mandatory connector socket(s) need in-game activation")
-        self.note('Compared live nodes. Connector socket activation via ReleaseNode is unverified; missing sockets require in-game unlock and fresh comparison.')
+        if missing_sockets_map:
+            self.note(self.manual_connector_message(missing_sockets_map))
+        else:
+            self.note('Compared live nodes. No missing mandatory connector socket detected.')
         strict_rows=checked_plan(display_profile,data,self.meta,region)[0]
         blockers,totals=blocked_report(display_profile,data,self.meta,strict_rows)
         if totals['missing_path']:
@@ -436,7 +439,6 @@ class App:
         server_check=self.server_check.get()
         batch_size=int(self.batch_size.get())
         auto_routes=self.auto_routes.get()
-        later_node_probe=self.later_node_probe.get()
         # Direct ReleaseNode for an empty S-004 returned INVALID_ARGUMENT.
         # Report mandatory sockets but never silently add them as write targets.
         profile,auto_sockets=suggest_required_socket_unlocks(original,snapshot,meta)
@@ -448,18 +450,19 @@ class App:
         # user enabled server validation for experimental single-node writes.
         approved=node_changes(checked_plan(profile,snapshot,meta,region,
                                         server_check=False)[0])
-        remote_candidate=(later_target_candidate(
-            profile,snapshot,meta,region,{key(c) for c in approved})
-            if later_node_probe else None)
-        if not any(c.ready and c.kind=='release' for c in approved) and any(c.kind=='release' for c in approved) and not remote_candidate:
+        if not any(c.ready and c.kind=='release' for c in approved) and any(c.kind=='release' for c in approved):
             issues,_=blocked_report(profile,snapshot,meta,approved)
             first=next((issue for issue in issues if 'connector socket ' in issue.lower()),'')
             messagebox.showwarning('Unlock path blocked',
                 'No connected node unlocks are eligible. Apply All will not try distant nodes or reset other sockets while those unlocks are blocked.\n\n'
                 + (first+'\n\n' if first else '')
-                + 'Activate the required connector socket in the game first (no card is required), then Compare with game and Apply All again. The game-validation override does not bypass this safety rule.')
+                + (self.manual_connector_message(auto_sockets) or
+                   'Buy the missing path or connector nodes manually in the game, then Compare with game.'))
+            self.note(self.manual_connector_message(auto_sockets) or
+                      'Unlock path blocked. Buy missing connector/path nodes manually, then Compare with game.')
+            self.tabs.select(self.log_tab)
             return
-        if not any(c.ready for c in approved) and not remote_candidate:
+        if not any(c.ready for c in approved):
             messagebox.showinfo('No eligible nodes',
                 'No locally connected node changes are eligible. Use Copy blocked node report to inspect missing paths, levels, materials and connector sockets.')
             return
@@ -481,13 +484,10 @@ class App:
             socket_note=(
                 f'\nCONNECTOR SOCKETS REQUIRING MANUAL IN-GAME ACTIVATION: {auto_socket_count}\n'
                 'These socket nodes are missing from the JSON but required to reach desired branches. '
-                'The game rejected ReleaseNode for empty S-004 (gRPC 3), so this app will NOT attempt '
-                'to buy connector sockets directly with that RPC. '
-                + ('An explicitly enabled ONE-TIME distant-node test may let the game unlock this socket as part of a route; success is not proven.\n'
-                   if remote_candidate else
-                   'Dependent branches remain blocked until you activate the socket in game and compare again.\n')
-                +preview+'\nDo not confuse an empty socket with an installed connector card. '
-                'No connector cards will be placed.\n')
+                'Buy these socket nodes manually in game, without equipping cards, '
+                'then Compare with game and Apply All again. The app will not retry '
+                'the rejected connector RPC or a distant-node auto-unlock.\n'
+                +preview+'\nNo connector cards will be placed.\n')
         additions=''
         if extra_count:
             examples='\n'.join(
@@ -511,25 +511,11 @@ class App:
                if auto_routes else
                (f'Apply All groups up to {batch_size} locally eligible nodes per ReleaseNode/ResetNode RPC, with safe connectivity ordering.\n'))
             +f'Resets still use up to {batch_size} nodes per ResetNode RPC.\n'
-            + (f'\nEXPERIMENTAL ONE-TIME LATER-NODE TEST: '
-               f'{meta.name(remote_candidate[0].character)} '
-               f'({remote_candidate[0].character}) / {remote_candidate[0].socket} '
-               f'behind locked {remote_candidate[1]}. '
-               'Sends the later node alone once and checks whether the game also '
-               'unlocked the connector and its path. Previously Y-009 was rejected '
-               'with S-004 locked, so this may fail too. Extra nodes and resource '
-               'costs are not guaranteed or limited to the JSON. No automatic retry.\n'
-               if remote_candidate else
-               ('\nNo eligible missing-connector target found for the experimental test.\n'
-                if later_node_probe else ''))
             +'The app stops on unexpected results, and never retries or rolls back an uncertain write.\n\nProceed?'):
             return
         self.validated=None;self.cancel_batch.clear();self.batch_running=True
-        self.status.set(
-            'Rechecking account before ONE experimental distant-node request…'
-            if remote_candidate else
-            ('Rechecking account before connected route batches…' if auto_routes else
-             f'Rechecking account before node batches (up to {batch_size} nodes/RPC)…'))
+        self.status.set('Rechecking account before connected route batches…' if auto_routes else
+                        f'Rechecking account before node batches (up to {batch_size} nodes/RPC)…')
         def job():
             def op(read,modify):
                 result=apply_nodes(profile,snapshot,meta,region,uid,approved,read,modify,
@@ -537,8 +523,7 @@ class App:
                     lambda done,total,b:self.q.put(('progress',
                         f'{done}/{total} verified — {b.kind} {meta.name(b.character)} batch of {len(b.nodes)}: '
                         +', '.join(b.nodes[:4])+(' …' if len(b.nodes)>4 else ''))),
-                    server_check=server_check,batch_size=batch_size,auto_routes=auto_routes,
-                    later_node_probe=later_node_probe)
+                    server_check=server_check,batch_size=batch_size,auto_routes=auto_routes)
                 if extra_count:
                     result.reason+=f' {extra_count} inferred bridge nodes were in this session plan only; update the original JSON before re-applying.'
                 if auto_socket_count and not result.uncertain:
