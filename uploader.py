@@ -5,7 +5,7 @@ import tkinter as tk
 from tkinter import ttk,filedialog,messagebox
 from board_import import load_profiles,plan,live_state,confirm_single,rpc_request,verify_change,RPC_METHODS
 from board_metadata import Metadata,COLORS
-from board_batch import apply_nodes,node_changes
+from board_batch import apply_nodes,node_changes,reset_plan,reset_all_nodes
 from app_update import VERSION,check as check_app_update,install as install_app_update
 from board_checks import decode_balances,checked_plan,preflight,costs,level_for
 from metadata_refresh import load_cached,refresh
@@ -53,6 +53,8 @@ class App:
         self.apply=ttk.Button(top,text='Apply ONE selected change',command=self.write,state='disabled');self.apply.pack(side='left',padx=5)
         self.refresh_button=ttk.Button(top,text='Refresh metadata',command=self.refresh_metadata);self.refresh_button.pack(side='left',padx=5)
         actions=ttk.Frame(root,padding=(10,0));actions.pack(fill='x')
+        self.reset_all=ttk.Button(actions,text='Reset all nodes',command=self.reset_boards,state='disabled')
+        self.reset_all.pack(side='left',padx=5)
         self.apply_all=ttk.Button(actions,text='Apply all nodes',command=self.write_all,state='disabled');self.apply_all.pack(side='left',padx=5)
         self.cancel_button=ttk.Button(actions,text='Stop batch',command=self.stop_batch,state='disabled');self.cancel_button.pack(side='left',padx=5)
         self.server_check=tk.BooleanVar(value=False)
@@ -192,6 +194,7 @@ class App:
         self.apply.configure(state='normal' if ok else 'disabled')
         all_ok=not self.busy and self.validated is not None and any(c.ready for c in node_changes(self.changes))
         self.apply_all.configure(state='normal' if all_ok else 'disabled')
+        self.reset_all.configure(state='normal' if not self.busy and self.validated is not None and self.snapshot is not None else 'disabled')
         self.cancel_button.configure(state='normal' if self.batch_running and not self.cancel_batch.is_set() else 'disabled')
         self.update_button.configure(state='disabled' if self.busy else 'normal')
         self.server_check_button.configure(state='disabled' if self.busy else 'normal')
@@ -295,6 +298,32 @@ class App:
         self.cancel_batch.set()
         self.status.set('Stopping after the current node operation…')
         self.buttons()
+    def reset_boards(self):
+        if self.busy or not self.validated or self.snapshot is None:return
+        p,r,uid=self.validated
+        snapshot=self.snapshot;meta=self.meta
+        groups,blocked=reset_plan(p,snapshot,meta,r)
+        blockers='\n'.join(meta.name(cid)+': '+reason for cid,reason in blocked.items())
+        if not groups:
+            messagebox.showinfo('Reset all nodes',blockers or 'All selected boards already have no non-root nodes to reset.')
+            return
+        total=sum(len(g.nodes) for g in groups)
+        scope='\n'.join(f'{meta.name(g.character)}: {len(g.nodes)} nodes' for g in groups)
+        if not messagebox.askyesno('Confirm reset all nodes',
+            f'Account {uid} ({r.upper()})\nReset {total} unlocked nodes on {len(groups)} boards in the selected JSON preset, including nodes you intend to unlock again?\n\n{scope}\n\n'
+            'The root and existing connectors will be preserved. Boards with occupied non-root sockets are skipped.\n'
+            + ('\nSkipped boards:\n'+blockers+'\n' if blockers else '')
+            + '\nRefunds and reset behavior are not guaranteed. Each board is verified; the app stops on unexpected results. No automatic rollback or retry. This does not apply the JSON afterwards.\n\nProceed with the reset?'):
+            return
+        self.validated=None;self.cancel_batch.clear();self.batch_running=True
+        self.status.set('Rechecking account before resetting nodes…')
+        def job():
+            def op(read,modify):
+                return reset_all_nodes(p,snapshot,meta,r,uid,groups,read,modify,
+                    self.cancel_batch.is_set,
+                    lambda done,total,g:self.q.put(('progress',f'{done}/{total} nodes verified — resetting {meta.name(g.character)}')))
+            return ('batch',p,r,with_account(r,op))
+        self.task(job)
     def write_all(self):
         if self.busy or not self.validated or self.snapshot is None:return
         approved=node_changes(self.changes)
@@ -402,6 +431,7 @@ def offline_smoke_test(marker):
         app=App(root)
         assert app.meta.positions('chr-00001')
         assert len(app.tabs.tabs())==2
+        assert app.reset_all.cget('text')=='Reset all nodes'
         assert app.meta.card_name('card-00030-5-uniq-0125-00')!='card-00030-5-uniq-0125-00'
         root.update_idletasks()
     finally:
