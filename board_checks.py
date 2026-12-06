@@ -30,12 +30,12 @@ def decode_balances(raw, proto, schema):
             result[output]=None
     return result
 
-def reachable(positions, active):
+def reachable(positions, active, start='S-001'):
     """Orthogonal grid adjacency, inferred from coordinates; no authoritative edge table."""
     active=set(active)|{'S-001'}
     lookup={tuple(positions[n]):n for n in active if n in positions}
-    if 'S-001' not in positions:return set()
-    seen={'S-001'}; todo=['S-001']
+    if start not in active or start not in positions:return set()
+    seen={start}; todo=[start]
     while todo:
         n=todo.pop();x,y=positions[n]
         for dx,dy in ((1,0),(-1,0),(0,1),(0,-1)):
@@ -64,7 +64,7 @@ def costs(meta,cid,nid,data):
         result.append(('Board points',int(row[3]),None if points is None or not pid else points.get(pid,0)))
     return result
 
-def preflight(change,meta,data,region):
+def preflight(change,meta,data,region,*,server_check=False):
     if change.issue:return change
     from board_import import live_state
     _,_,boards=live_state(data)
@@ -86,14 +86,17 @@ def preflight(change,meta,data,region):
         active=set(released)|set(cards)|{'S-001'}
         if not active <= set(pos):
             issue='Live board has unknown coordinates'
-        elif not active <= reachable(pos,active):
-            issue='Live board does not match inferred grid connectivity'
         elif change.kind=='reset':
             remaining=active-{nid}
-            if not remaining <= reachable(pos,remaining):
+            # Unrelated pre-existing disconnected components must not block a leaf reset.
+            component=reachable(pos,active,start=nid)-{nid}
+            root_before=reachable(pos,active)-{nid}
+            root_after=reachable(pos,remaining)
+            split=bool(component and not component <= reachable(pos,remaining,start=min(component)))
+            if not server_check and (not root_before <= root_after or split):
                 issue='Reset may disconnect dependent nodes'
         elif change.kind=='release':
-            if nid not in reachable(pos,active|{nid}):
+            if not server_check and nid not in reachable(pos,active|{nid}):
                 issue='Unlock requires a connected neighboring node'
             else:
                 level=level_for(meta,data)
@@ -116,7 +119,7 @@ def preflight(change,meta,data,region):
                             issue=f'Insufficient {name}: {available}/{needed}';break
     return replace(change,issue=issue) if issue else change
 
-def checked_plan(profile,data,meta,region):
+def checked_plan(profile,data,meta,region,*,server_check=False):
     from board_import import plan
     changes,add,remove=plan(profile,data)
-    return [preflight(c,meta,data,region) for c in changes],add,remove
+    return [preflight(c,meta,data,region,server_check=server_check) for c in changes],add,remove

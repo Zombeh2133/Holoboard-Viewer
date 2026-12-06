@@ -55,6 +55,34 @@ class CompareTests(unittest.TestCase):
         self.assertIn('Requires player level',preflight(Change(CID,'S-002','Locked','Unlocked',kind='release'),m,
             {**d,'userCharacterSkillTreeList':[{'characterId':CID,'releasedSkillTreeNodeGroupIds':list(m.positions(CID)),
             'connectedSkillTreeNodeGroupIds':[],'connectedSkillTreeNodeCardIds':[]}]},'us').issue)
+    def test_unrelated_disconnected_branch_does_not_block(self):
+        m,p,d=fixture()
+        d['userCharacterSkillTreeList'][0]['releasedSkillTreeNodeGroupIds'].append('R-009')
+        release=Change(CID,'B-002','Locked','Unlocked',kind='release')
+        self.assertTrue(preflight(release,m,d,'us').ready)
+        reset=Change(CID,'B-001','Unlocked','Locked',kind='reset')
+        self.assertTrue(preflight(reset,m,d,'us').ready)
+    def test_game_validation_keeps_material_checks(self):
+        m,p,d=fixture()
+        release=Change(CID,'B-005','Locked','Unlocked',kind='release')
+        self.assertIn('neighboring',preflight(release,m,d,'us').issue)
+        self.assertTrue(preflight(release,m,d,'us',server_check=True).ready)
+        d['materials']={}
+        self.assertIn('Insufficient',preflight(release,m,d,'us',server_check=True).issue)
+        d['masterVersion']='different'
+        self.assertIn('version',preflight(release,m,d,'us',server_check=True).issue)
+    def test_socket_targets_preserved(self):
+        from board_import import plan
+        m,p,d=fixture()
+        b=d['userCharacterSkillTreeList'][0]
+        b['connectedSkillTreeNodeGroupIds'].append('S-002')
+        b['connectedSkillTreeNodeCardIds'].append(B)
+        p['characters'][CID]['connectCards']['S-002']=B
+        p['characters'][CID]['connectCards']['S-001']=A
+        self.assertFalse(any(c.socket=='S-002' for c in plan(p,d)[0]))
+        del p['characters'][CID]['connectCards']['S-002']
+        reset=next(c for c in checked_plan(p,d,m,'us',server_check=True)[0] if c.socket=='S-002' and c.kind=='reset')
+        self.assertFalse(reset.ready)
     def test_metadata_and_downgrade(self):
         import copy
         m,p,d=fixture()

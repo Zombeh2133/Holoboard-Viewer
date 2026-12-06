@@ -1,5 +1,5 @@
 """Read-only comparison of a Hoshidori preset and a live board."""
-from board_import import CARD_ALIASES, live_state
+from board_import import CARD_ALIASES, live_state, desired_nodes
 
 ROOT = 'S-001'
 DIFF_COLORS = {'add':'#30d58b', 'remove':'#f07178', 'connector':'#ffd166'}
@@ -9,8 +9,8 @@ def compare_board(profile, data, cid):
     desired = profile['characters'][cid]
     exists = cid in boards
     live_nodes, live_cards = boards.get(cid, (set(), {}))
-    target_nodes = set(desired['selectedNodeIds']) - {ROOT}
-    live_nodes = set(live_nodes) - {ROOT}
+    target_nodes = desired_nodes(desired)
+    live_nodes = (set(live_nodes) | set(live_cards)) - {ROOT}
     target_cards = {s:CARD_ALIASES.get(c,c) for s,c in desired['connectCards'].items()}
     sockets = sorted(set(live_cards) | set(target_cards))
     return {'exists':exists,'live_nodes':live_nodes,'target_nodes':target_nodes,

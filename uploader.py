@@ -55,6 +55,9 @@ class App:
         actions=ttk.Frame(root,padding=(10,0));actions.pack(fill='x')
         self.apply_all=ttk.Button(actions,text='Apply all nodes',command=self.write_all,state='disabled');self.apply_all.pack(side='left',padx=5)
         self.cancel_button=ttk.Button(actions,text='Stop batch',command=self.stop_batch,state='disabled');self.cancel_button.pack(side='left',padx=5)
+        self.server_check=tk.BooleanVar(value=False)
+        self.server_check_button=ttk.Checkbutton(actions,text='Let game validate uncertain paths',variable=self.server_check,command=self.change_path_mode)
+        self.server_check_button.pack(side='left',padx=5)
         self.update_button=ttk.Button(actions,text='Check for updates',command=self.check_updates);self.update_button.pack(side='right',padx=5)
         ttk.Label(actions,text='v'+VERSION).pack(side='right',padx=5)
         root.protocol('WM_DELETE_WINDOW',self.on_close)
@@ -191,6 +194,15 @@ class App:
         self.apply_all.configure(state='normal' if all_ok else 'disabled')
         self.cancel_button.configure(state='normal' if self.batch_running and not self.cancel_batch.is_set() else 'disabled')
         self.update_button.configure(state='disabled' if self.busy else 'normal')
+        self.server_check_button.configure(state='disabled' if self.busy else 'normal')
+    def change_path_mode(self):
+        if self.server_check.get() and not messagebox.askyesno('Uncertain board paths',
+            'Board coordinates are not an authoritative dependency graph. This option lets the game decide uncertain node paths. A reset could affect dependent nodes or materials. Every write is verified; the app stops on a rejection, unexpected change or uncertain result. Nothing is automatically rolled back. Enable this option?'):
+            self.server_check.set(False)
+        if self.validated is not None and self.snapshot is not None:
+            p,r,_=self.validated
+            self.show(p,r,self.snapshot)
+        self.buttons()
     def invalidate(self):
         self.validated=None;self.changes=[];self.snapshot=None;self.compare_profile=None
         self.render_materials()
@@ -225,15 +237,18 @@ class App:
             return ('compare',profile,region,data,meta,msg)
         self.task(job)
     def show(self,profile,region,data):
-        uid,_,self.boards=live_state(data);self.changes,add,remove=checked_plan(profile,data,self.meta,region);self.validated=(profile,region,uid)
+        uid,_,self.boards=live_state(data);self.changes,add,remove=checked_plan(profile,data,self.meta,region,server_check=self.server_check.get());self.validated=(profile,region,uid)
         self.changes=[c for c in self.changes if c.before!=c.after]
         self.snapshot=data;self.compare_profile=profile
         self.render_materials()
         self.table.delete(*self.table.get_children())
+        strict={ (c.kind,c.character,c.socket):c for c in checked_plan(profile,data,self.meta,region)[0] }
         for i,c in enumerate(self.changes):
+            local=strict.get((c.kind,c.character,c.socket))
+            status=c.issue or ('Game validation required — '+local.issue if local and local.issue else 'Ready — server checks apply' if c.kind!='connect' else 'Ready')
             before=self.meta.card_name(c.before) if c.kind=='connect' and c.before else c.before or 'Empty'
             after=self.meta.card_name(c.after) if c.kind=='connect' and c.after else c.after or 'Empty'
-            self.table.insert('','end',iid=str(i),values=(self.meta.name(c.character),c.socket,self.meta.effect(c.character,c.socket),{'connect':'Connector','release':'Unlock','reset':'Reset'}[c.kind],before,after,c.issue or ('Ready — server checks apply' if c.kind!='connect' else 'Ready')))
+            self.table.insert('','end',iid=str(i),values=(self.meta.name(c.character),c.socket,self.meta.effect(c.character,c.socket),{'connect':'Connector','release':'Unlock','reset':'Reset'}[c.kind],before,after,status))
         if self.changes:self.table.selection_set('0');self.table.focus('0')
         self.render_preview()
         ready=sum(c.ready and c.kind=='connect' for c in self.changes)
@@ -246,13 +261,16 @@ class App:
         change=self.changes[int(sel[0])]
         if not change.ready:return
         profile,region,uid=self.validated
+        server_check=self.server_check.get()
         warning={'connect':'Replace the selected connector.', 'release':'Unlock this node. The server may consume materials and enforce prerequisites.', 'reset':'Reset this node. The server may also reset dependent nodes or affect connectors and resources. Refunds are not guaranteed.'}[change.kind]
+        if server_check and change.kind!='connect':
+            warning+=' Unverified local paths will be checked by the game; dependent changes are possible.'
         if not messagebox.askyesno('Confirm live '+change.kind,f'Account {uid} ({region.upper()})\n{self.meta.name(change.character)} ({change.character}) / {change.socket}\n{change.before or "Empty"} → {change.after}\n\n{warning}\n\nSend exactly one experimental game RPC? Unofficial access may violate game rules. No automatic retry.'):return
         self.validated=None;self.status.set('Rechecking account and sending one selected operation…')
         def job():
             def op(read,modify):
                 fresh=read();confirm_single(profile,fresh,uid,change)
-                checked=preflight(change,self.meta,fresh,region)
+                checked=preflight(change,self.meta,fresh,region,server_check=server_check)
                 if not checked.ready:raise ValueError(checked.issue or 'Change is no longer eligible')
                 try:modify(change)
                 except Exception:
@@ -282,10 +300,12 @@ class App:
         approved=node_changes(self.changes)
         if not any(c.ready for c in approved):return
         p,r,uid=self.validated
+        server_check=self.server_check.get()
         unlocks=sum(c.kind=='release' for c in approved);resets=len(approved)-unlocks
         if not messagebox.askyesno('Confirm all node changes',
             f'Account {uid} ({r.upper()})\n\n{unlocks} unlocks and {resets} resets across the uploaded preset.\n'
-            'Connector changes are NOT included. Materials may be consumed. Resets may affect dependent nodes and refunds are not guaranteed.\n'
+            'Connector changes are NOT included. Materials may be consumed. Resets may affect dependent nodes and refunds are not guaranteed.\n' +
+            ('Uncertain paths will be validated by the game. Dependent changes are possible.\n' if server_check else '') +
             'The app will recheck eligibility after each operation, stop on uncertain results, and leave blocked nodes unapplied. This is not an atomic transaction.\n\nProceed with these node changes?'):
             return
         snapshot=self.snapshot;meta=self.meta
@@ -295,7 +315,7 @@ class App:
             def op(read,modify):
                 return apply_nodes(p,snapshot,meta,r,uid,approved,read,modify,
                     self.cancel_batch.is_set,
-                    lambda done,total,c:self.q.put(('progress',f'{done}/{total} verified — {c.kind} {meta.name(c.character)} {c.socket}')))
+                    lambda done,total,c:self.q.put(('progress',f'{done}/{total} verified — {c.kind} {meta.name(c.character)} {c.socket}')), server_check=server_check)
             return ('batch',p,r,with_account(r,op))
         self.task(job)
     def startup_update_check(self):

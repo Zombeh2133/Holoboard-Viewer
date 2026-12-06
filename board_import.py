@@ -61,6 +61,10 @@ def live_state(data):
         boards[cid]=(set(b['releasedSkillTreeNodeGroupIds']),{n:v for n,v in zip(s,c) if v})
     return uid,owned,boards
 
+def desired_nodes(board):
+    # A connector in the preset explicitly requires its socket to be unlocked.
+    return (set(board['selectedNodeIds']) | set(board['connectCards'])) - {'S-001'}
+
 def plan(profile,data):
     uid,owned,boards=live_state(data)
     desired=profile['characters'];changes=[];node_add=node_remove=0
@@ -70,8 +74,8 @@ def plan(profile,data):
     for cid,b in desired.items():
         live=boards.get(cid);released,current=live if live is not None else (set(),{})
         # S-001 is the root connector in the export and need not appear in selectedNodeIds.
-        target=set(b['selectedNodeIds'])-{'S-001'}
-        existing=released-{'S-001'}
+        target=desired_nodes(b)
+        existing=(released | set(current))-{'S-001'}
         additions=target-existing;removals=existing-target
         node_add+=len(additions);node_remove+=len(removals)
         for n in sorted(additions):
@@ -87,11 +91,13 @@ def plan(profile,data):
             elif c not in owned:issue='Card not owned by live account'
             elif live is None:issue='No live board for character'
             elif s not in released and s not in current:issue='Socket not confirmed unlocked by live data'
-            elif before!=c and any(loc!=(cid,s) for loc in used.get(c,[])):issue='Card currently equipped elsewhere; no automatic move'
+            elif before!=c and any(loc!=(cid,s) for loc in used.get(c,[])):
+                locations=', '.join(f'{member}/{socket}' for member,socket in used[c] if (member,socket)!=(cid,s))
+                issue='Card equipped at '+locations+'; replace it in game first'
             if before!=c:changes.append(Change(cid,s,before,c,issue))
         # An omitted socket is not authorization to remove its card.
         for s,c in current.items():
-            if s not in b['connectCards']:changes.append(Change(cid,s,c,'','Removal disabled in first test'))
+            if s not in b['connectCards']:changes.append(Change(cid,s,c,'','Occupied socket omitted; remove connector in game first'))
     return changes,node_add,node_remove
 
 def confirm_single(profile,fresh,expected_uid,change):
