@@ -131,11 +131,12 @@ def required_locked_socket(data,meta,cid,nid):
 
 
 def suggest_required_socket_unlocks(profile,data,meta):
-    """Add only mandatory, unowned connector SOCKET NODES to a session preset.
+    """Report mandatory sockets without authorizing unknown connector writes.
 
-    Connector node unlocks do not depend on a card being equipped. Never
-    modify connectCards or the uploaded JSON. Missing ordinary path nodes
-    remain handled by the separate opt-in bridge planner.
+    A direct ReleaseNode for an empty S-004 returned gRPC INVALID_ARGUMENT.
+    The client cannot currently reproduce the game's in-UI socket activation.
+    Return the original session profile unchanged and list sockets for manual
+    in-game activation; never silently add them as ReleaseNode targets.
     """
     augmented=deepcopy(profile)
     _,_,boards=live_state(data)
@@ -154,7 +155,6 @@ def suggest_required_socket_unlocks(profile,data,meta):
             if socket and socket not in selected and socket not in active:
                 required.add(socket)
         if required:
-            board['selectedNodeIds']=sorted(set(board['selectedNodeIds'])|required)
             additions[cid]=tuple(sorted(required))
     return augmented,additions
 
@@ -196,7 +196,7 @@ def blocked_report(profile,data,meta,changes):
             selected=desired_nodes(profile['characters'][change.character])
             if socket not in selected:
                 reason=(f'Missing required connector socket {socket} from JSON; '
-                        'enable Add missing path nodes, review extras, and apply again')
+                        'unlock it manually in game, then Compare with game')
                 missing+=1
             else:
                 reason=f'Waiting for connector socket {socket} to unlock first'
