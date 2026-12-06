@@ -5,7 +5,7 @@ import tkinter as tk
 from tkinter import ttk,filedialog,messagebox
 from board_import import load_profiles,plan,live_state,confirm_single,rpc_request,verify_change,RPC_METHODS
 from board_metadata import Metadata,COLORS
-from board_batch import apply_nodes,node_changes,reset_plan,reset_all_nodes,later_target_candidate,key
+from board_batch import apply_nodes,node_changes,reset_plan,reset_all_nodes
 from app_update import VERSION,check as check_app_update,install as install_app_update
 from board_checks import decode_balances,checked_plan,preflight,costs,level_for
 from board_paths import suggest_bridges,suggest_required_socket_unlocks,describe_path_gap,blocked_report
@@ -76,16 +76,6 @@ class App:
         self.auto_routes_button.pack(side='left',padx=5)
         ttk.Label(route_actions,text='Send full connected node lists; no isolated distant-node requests.',
                   wraplength=850).pack(side='left',padx=8)
-        experiment_actions=ttk.Frame(root,padding=(10,0));experiment_actions.pack(fill='x')
-        self.later_node_probe=tk.BooleanVar(value=False)
-        self.later_probe_button=ttk.Checkbutton(
-            experiment_actions,
-            text='Try distant-node auto-unlock once (experimental)',
-            variable=self.later_node_probe,command=self.change_later_node_probe)
-        self.later_probe_button.pack(side='left',padx=5)
-        ttk.Label(experiment_actions,
-                  text='One ReleaseNode test only; the game UI route may not work through RPC. May spend extra materials.',
-                  wraplength=780).pack(side='left',padx=8)
         self.update_button=ttk.Button(actions,text='Check for updates',command=self.check_updates);self.update_button.pack(side='right',padx=5)
         ttk.Label(actions,text='v'+VERSION).pack(side='right',padx=5)
         root.protocol('WM_DELETE_WINDOW',self.on_close)
@@ -94,6 +84,7 @@ class App:
         self.tabs=ttk.Notebook(root);self.tabs.pack(fill='both',expand=True,padx=8,pady=4)
         changes_tab=ttk.Frame(self.tabs);self.tabs.add(changes_tab,text='Proposed changes')
         materials_tab=ttk.Frame(self.tabs);self.tabs.add(materials_tab,text='Materials')
+        self.log_tab=ttk.Frame(self.tabs);self.tabs.add(self.log_tab,text='Activity log')
         columns=('character','node','effect','operation','before','after','status')
         table_frame=ttk.Frame(changes_tab);table_frame.pack(fill='both',expand=True,padx=10,pady=5)
         table_frame.rowconfigure(0,weight=1);table_frame.columnconfigure(0,weight=1)
@@ -117,11 +108,56 @@ class App:
         ttk.Checkbutton(detail,text='Zoom into selected node',variable=self.focus,command=self.render_preview).pack(anchor='w',pady=5)
         ttk.Label(detail,text='Filled = unlocked now | hollow = locked | gold ring = selected\nSquare = connector socket; diagram uses actual grid coordinates, not game artwork.',wraplength=650).pack(anchor='w',pady=5)
         self.build_materials(materials_tab)
-        self.log=tk.Text(root,height=4,state='disabled',wrap='word');self.log.pack(fill='x',padx=10,pady=5)
-        ttk.Label(root,text='Only nodes are changed. All connectors are manual in game. Each operation is verified; unexpected results stop the batch.',padding=8).pack(fill='x')
+        self.build_log(self.log_tab)
+        ttk.Label(root,text='Only nodes are changed. Connector sockets must be activated manually in game. Every RPC batch is verified.',padding=8).pack(fill='x')
         root.after(100,self.poll)
         root.after(250,self.refresh_metadata)
         if getattr(sys,'frozen',False):root.after(700,self.startup_update_check)
+    def build_log(self,parent):
+        toolbar=ttk.Frame(parent,padding=(12,8));toolbar.pack(fill='x')
+        ttk.Label(toolbar,text='Activity log — imports, progress, skipped nodes and errors').pack(side='left')
+        ttk.Button(toolbar,text='Copy log',command=self.copy_log).pack(side='right',padx=(5,0))
+        ttk.Button(toolbar,text='Clear log',command=self.clear_log).pack(side='right',padx=(5,0))
+        frame=ttk.Frame(parent,padding=(10,0,10,10));frame.pack(fill='both',expand=True)
+        self.log=tk.Text(frame,state='disabled',wrap='word',font=('Consolas',10),padx=10,pady=8)
+        self.log.pack(side='left',fill='both',expand=True)
+        scroll=ttk.Scrollbar(frame,orient='vertical',command=self.log.yview)
+        scroll.pack(side='right',fill='y')
+        self.log.configure(yscrollcommand=scroll.set)
+    def copy_log(self):
+        content=self.log.get('1.0','end-1c')
+        if not content:return
+        self.root.clipboard_clear();self.root.clipboard_append(content)
+    def clear_log(self):
+        self.log.configure(state='normal')
+        self.log.delete('1.0','end')
+        self.log.configure(state='disabled')
+    def blocked_connector_map(self,changes):
+        """Find locked connector requirements whether present in JSON or not."""
+        missing={}
+        for change in changes:
+            if change.kind!='release' or change.ready:
+                continue
+            issue=change.issue or ''
+            socket=None
+            if issue.startswith('Unlock requires connector socket '):
+                socket=issue.split('socket ',1)[1].split(' ',1)[0]
+            elif change.socket in ('S-002','S-003','S-004') and 'in-game action' in issue:
+                socket=change.socket
+            if socket in ('S-002','S-003','S-004'):
+                missing.setdefault(change.character,set()).add(socket)
+        return {cid:tuple(sorted(nodes)) for cid,nodes in missing.items()}
+    def manual_connector_message(self, missing):
+        """One actionable message, grouped by Holomem and exact socket ID."""
+        if not missing:return ''
+        lines=[]
+        for cid,nodes in sorted(missing.items()):
+            lines.append(f'{self.meta.name(cid)} ({cid}): '+', '.join(sorted(nodes)))
+        shown='\n'.join(lines[:12])
+        if len(lines)>12:shown+=f'\n... and {len(lines)-12} more members'
+        return ('Buy these connector socket nodes MANUALLY in the game '
+                '(no card needs to be equipped):\n'+shown+
+                '\nThen select Compare with game and Apply All Nodes again.')
     def build_materials(self,parent):
         self.material_summary=tk.StringVar(value='Compare with the game to read actual balances.')
         ttk.Label(parent,textvariable=self.material_summary,padding=8).pack(fill='x')
@@ -227,7 +263,7 @@ class App:
         self.apply.configure(state='normal' if ok else 'disabled')
         all_ok=(not self.busy and self.validated is not None and (
             any(c.ready for c in node_changes(self.changes)) or
-            ((self.bridge_mode.get() or self.auto_routes.get() or self.later_node_probe.get())
+            ((self.bridge_mode.get() or self.auto_routes.get())
              and any(c.kind=='release' for c in node_changes(self.changes)))))
         self.apply_all.configure(state='normal' if all_ok else 'disabled')
         self.reset_all.configure(state='normal' if not self.busy and self.validated is not None and self.snapshot is not None else 'disabled')
@@ -236,7 +272,6 @@ class App:
         self.server_check_button.configure(state='disabled' if self.busy else 'normal')
         self.bridge_button.configure(state='disabled' if self.busy else 'normal')
         self.auto_routes_button.configure(state='disabled' if self.busy else 'normal')
-        self.later_probe_button.configure(state='disabled' if self.busy else 'normal')
         self.batch_combo.configure(state='disabled' if self.busy else 'readonly')
         self.copy_report_button.configure(state='normal' if self.snapshot is not None and self.compare_profile is not None and not self.busy else 'disabled')
     def copy_blocked_report(self):
@@ -252,18 +287,6 @@ class App:
         self.root.clipboard_clear();self.root.clipboard_append(report)
         self.note(f'Copied {len(lines)} blocked node details to clipboard.')
         messagebox.showinfo('Blocked node report',f'Copied {len(lines)} blocked nodes with member IDs, node IDs and possible missing paths.')
-    def change_later_node_probe(self):
-        if self.later_node_probe.get() and not messagebox.askyesno(
-            'Experimental later-node RPC',
-            'The game UI can buy a path to a distant node, but the ReleaseNode RPC '
-            'previously rejected Y-009 when S-004 was locked. Try ONE more distant '
-            'target for ONE missing connector branch?\n\n'
-            'The game might reject it again, or may buy extra path/connector '
-            'nodes and consume additional materials. Every new node will be '
-            'checked against the live board. No automatic retries.\n\n'
-            'The original JSON will not be modified.'):
-            self.later_node_probe.set(False)
-        self.buttons()
     def change_auto_route(self):
         if self.auto_routes.get():
             self.note('Route-batch mode: Apply All groups connected nodes in one ReleaseNode RPC; no unsupported endpoint-only requests.')
@@ -331,9 +354,13 @@ class App:
         self.render_preview()
         nodes=sum(c.ready for c in self.changes)
         sockets=sum(c.ready and c.kind=='release' and c.socket.startswith('S-') for c in self.changes)
-        missing_sockets=sum(len(nodes) for nodes in missing_sockets_map.values())
-        self.status.set(f"{data.get('userProfile',{}).get('name','')} · {uid} · {region.upper()} | {add} JSON node additions, {remove} removals; {missing_sockets} missing mandatory connector socket(s) need in-game activation")
-        self.note('Compared live nodes. Connector socket activation via ReleaseNode is unverified; missing sockets require in-game unlock and fresh comparison.')
+        blocked_sockets=self.blocked_connector_map(self.changes)
+        missing_sockets=sum(len(nodes) for nodes in blocked_sockets.values())
+        self.status.set(f"{data.get('userProfile',{}).get('name','')} · {uid} · {region.upper()} | {add} JSON node additions, {remove} removals; {missing_sockets} locked connector socket(s) need in-game activation")
+        if blocked_sockets:
+            self.note(self.manual_connector_message(blocked_sockets))
+        else:
+            self.note('Compared live nodes. No missing mandatory connector socket detected.')
         strict_rows=checked_plan(display_profile,data,self.meta,region)[0]
         blockers,totals=blocked_report(display_profile,data,self.meta,strict_rows)
         if totals['missing_path']:
@@ -428,7 +455,6 @@ class App:
         server_check=self.server_check.get()
         batch_size=int(self.batch_size.get())
         auto_routes=self.auto_routes.get()
-        later_node_probe=self.later_node_probe.get()
         # Direct ReleaseNode for an empty S-004 returned INVALID_ARGUMENT.
         # Report mandatory sockets but never silently add them as write targets.
         profile,auto_sockets=suggest_required_socket_unlocks(original,snapshot,meta)
@@ -440,29 +466,31 @@ class App:
         # user enabled server validation for experimental single-node writes.
         approved=node_changes(checked_plan(profile,snapshot,meta,region,
                                         server_check=False)[0])
-        remote_candidate=(later_target_candidate(
-            profile,snapshot,meta,region,{key(c) for c in approved})
-            if later_node_probe else None)
-        if not any(c.ready and c.kind=='release' for c in approved) and any(c.kind=='release' for c in approved) and not remote_candidate:
+        manual_sockets=self.blocked_connector_map(approved)
+        if not any(c.ready and c.kind=='release' for c in approved) and any(c.kind=='release' for c in approved):
             issues,_=blocked_report(profile,snapshot,meta,approved)
             first=next((issue for issue in issues if 'connector socket ' in issue.lower()),'')
             messagebox.showwarning('Unlock path blocked',
                 'No connected node unlocks are eligible. Apply All will not try distant nodes or reset other sockets while those unlocks are blocked.\n\n'
                 + (first+'\n\n' if first else '')
-                + 'Activate the required connector socket in the game first (no card is required), then Compare with game and Apply All again. The game-validation override does not bypass this safety rule.')
+                + (self.manual_connector_message(manual_sockets) or
+                   'Buy the missing path or connector nodes manually in the game, then Compare with game.'))
+            self.note(self.manual_connector_message(manual_sockets) or
+                      'Unlock path blocked. Buy missing connector/path nodes manually, then Compare with game.')
+            self.tabs.select(self.log_tab)
             return
-        if not any(c.ready for c in approved) and not remote_candidate:
+        if not any(c.ready for c in approved):
             messagebox.showinfo('No eligible nodes',
                 'No locally connected node changes are eligible. Use Copy blocked node report to inspect missing paths, levels, materials and connector sockets.')
             return
         unlocks=sum(c.kind=='release' for c in approved)
         resets=len(approved)-unlocks
         extra_count=sum(len(nodes) for nodes in extra.values())
-        auto_socket_count=sum(len(nodes) for nodes in auto_sockets.values())
+        auto_socket_count=sum(len(nodes) for nodes in manual_sockets.values())
         socket_note=''
         if auto_socket_count:
             details=[]
-            for cid,nodes in sorted(auto_sockets.items()):
+            for cid,nodes in sorted(manual_sockets.items()):
                 for node in nodes:
                     budget=', '.join(
                         f'{need} {name} (available: {have if have is not None else "unknown"})'
@@ -473,13 +501,10 @@ class App:
             socket_note=(
                 f'\nCONNECTOR SOCKETS REQUIRING MANUAL IN-GAME ACTIVATION: {auto_socket_count}\n'
                 'These socket nodes are missing from the JSON but required to reach desired branches. '
-                'The game rejected ReleaseNode for empty S-004 (gRPC 3), so this app will NOT attempt '
-                'to buy connector sockets directly with that RPC. '
-                + ('An explicitly enabled ONE-TIME distant-node test may let the game unlock this socket as part of a route; success is not proven.\n'
-                   if remote_candidate else
-                   'Dependent branches remain blocked until you activate the socket in game and compare again.\n')
-                +preview+'\nDo not confuse an empty socket with an installed connector card. '
-                'No connector cards will be placed.\n')
+                'Buy these socket nodes manually in game, without equipping cards, '
+                'then Compare with game and Apply All again. The app will not retry '
+                'the rejected connector RPC or a distant-node auto-unlock.\n'
+                +preview+'\nNo connector cards will be placed.\n')
         additions=''
         if extra_count:
             examples='\n'.join(
@@ -503,25 +528,11 @@ class App:
                if auto_routes else
                (f'Apply All groups up to {batch_size} locally eligible nodes per ReleaseNode/ResetNode RPC, with safe connectivity ordering.\n'))
             +f'Resets still use up to {batch_size} nodes per ResetNode RPC.\n'
-            + (f'\nEXPERIMENTAL ONE-TIME LATER-NODE TEST: '
-               f'{meta.name(remote_candidate[0].character)} '
-               f'({remote_candidate[0].character}) / {remote_candidate[0].socket} '
-               f'behind locked {remote_candidate[1]}. '
-               'Sends the later node alone once and checks whether the game also '
-               'unlocked the connector and its path. Previously Y-009 was rejected '
-               'with S-004 locked, so this may fail too. Extra nodes and resource '
-               'costs are not guaranteed or limited to the JSON. No automatic retry.\n'
-               if remote_candidate else
-               ('\nNo eligible missing-connector target found for the experimental test.\n'
-                if later_node_probe else ''))
             +'The app stops on unexpected results, and never retries or rolls back an uncertain write.\n\nProceed?'):
             return
         self.validated=None;self.cancel_batch.clear();self.batch_running=True
-        self.status.set(
-            'Rechecking account before ONE experimental distant-node request…'
-            if remote_candidate else
-            ('Rechecking account before connected route batches…' if auto_routes else
-             f'Rechecking account before node batches (up to {batch_size} nodes/RPC)…'))
+        self.status.set('Rechecking account before connected route batches…' if auto_routes else
+                        f'Rechecking account before node batches (up to {batch_size} nodes/RPC)…')
         def job():
             def op(read,modify):
                 result=apply_nodes(profile,snapshot,meta,region,uid,approved,read,modify,
@@ -529,18 +540,19 @@ class App:
                     lambda done,total,b:self.q.put(('progress',
                         f'{done}/{total} verified — {b.kind} {meta.name(b.character)} batch of {len(b.nodes)}: '
                         +', '.join(b.nodes[:4])+(' …' if len(b.nodes)>4 else ''))),
-                    server_check=server_check,batch_size=batch_size,auto_routes=auto_routes,
-                    later_node_probe=later_node_probe)
+                    server_check=server_check,batch_size=batch_size,auto_routes=auto_routes)
                 if extra_count:
                     result.reason+=f' {extra_count} inferred bridge nodes were in this session plan only; update the original JSON before re-applying.'
                 if auto_socket_count and not result.uncertain:
                     _,_,live=live_state(result.data)
-                    missing=sum(
-                        nid not in live[cid][0] and nid not in live[cid][1]
-                        for cid,nodes in auto_sockets.items() if cid in live
-                        for nid in nodes)
-                    if missing:
-                        result.reason+=f' {missing} mandatory connector socket(s) still require in-game activation; Compare with game after unlocking them.'
+                    still_missing={
+                        cid:tuple(nid for nid in nodes
+                                  if cid in live and
+                                  nid not in live[cid][0] and nid not in live[cid][1])
+                        for cid,nodes in manual_sockets.items()}
+                    still_missing={cid:nodes for cid,nodes in still_missing.items() if nodes}
+                    if still_missing:
+                        result.reason+='\n\n'+self.manual_connector_message(still_missing)
                 return result
             return ('batch',profile,region,with_account(region,op))
         self.task(job)
@@ -568,7 +580,9 @@ class App:
                     self.note(v);continue
                 self.busy=False;self.batch_running=False
                 if k=='error':
-                    self.validated=None;self.status.set('Operation failed or unverified. Compare again.');self.note(v);messagebox.showerror('Operation failed',v)
+                    self.validated=None;self.status.set('Operation failed or unverified. Compare again.');self.note(v)
+                    self.tabs.select(self.log_tab)
+                    messagebox.showerror('Operation failed',v)
                 elif v[0]=='batch':
                     _,p,r,result=v
                     if result.uncertain:
@@ -576,10 +590,13 @@ class App:
                         self.table.delete(*self.table.get_children());self.render_materials();self.render_preview()
                         self.status.set(result.reason)
                         self.note(f'{result.applied}/{result.total} verified. '+result.reason)
+                        self.tabs.select(self.log_tab)
                         messagebox.showwarning('Batch stopped',f'{result.applied}/{result.total} verified. '+result.reason)
                     else:
                         self.show(result.profile or p,r,result.data)
                         self.note(f'{result.applied}/{result.total} verified. '+result.reason)
+                        if result.applied<result.total:
+                            self.tabs.select(self.log_tab)
                         messagebox.showinfo('Batch result',f'{result.applied}/{result.total} verified. '+result.reason)
                 elif v[0]=='update-check':
                     _,update,silent,error=v
@@ -627,7 +644,12 @@ def offline_smoke_test(marker):
     try:
         app=App(root)
         assert app.meta.positions('chr-00001')
-        assert len(app.tabs.tabs())==2
+        assert len(app.tabs.tabs())==3
+        assert app.tabs.tab(app.log_tab,'text')=='Activity log'
+        app.note('Smoke test log message')
+        assert 'Smoke test log message' in app.log.get('1.0','end-1c')
+        app.clear_log()
+        assert not app.log.get('1.0','end-1c')
         assert app.reset_all.cget('text')=='Reset all nodes'
         assert app.batch_combo.get()=='10'
         assert not app.auto_routes.get()
