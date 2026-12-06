@@ -4,7 +4,7 @@ import re
 from copy import deepcopy
 from board_import import live_state, desired_nodes, NodeBatch, MAX_NODE_BATCH, verify_batch, plan
 from board_checks import checked_plan, preflight
-from board_paths import blocked_report, _graph, _route
+from board_paths import blocked_report, _graph, _route, required_locked_socket
 
 def key(c):
     return (c.kind,c.character,c.socket,c.before,c.after)
@@ -153,9 +153,92 @@ def _safe_rpc_error(exc):
     return name+(' ('+', '.join(details)+')' if details else '')
 
 
+def later_target_candidate(profile,data,meta,region,pending,attempted=frozenset()):
+    """Pick a deep desired node behind a locked mandatory connector.
+
+    This requests an ordinary ReleaseNode on the target, not on S-004.
+    It is intentionally experimental: game-UI auto-routing is not
+    established to work identically through this RPC.
+    """
+    _,_,boards=live_state(data)
+    choices=[]
+    for change in node_changes(plan(profile,data)[0]):
+        if change.kind!='release' or key(change) not in pending:
+            continue
+        cid=change.character
+        if cid not in boards or change.socket.startswith('S-'):
+            continue
+        socket=required_locked_socket(data,meta,cid,change.socket)
+        if not socket or (cid,socket) in attempted:
+            continue
+        if not preflight(change,meta,data,region,
+                         server_check=True,remote_target=True).ready:
+            continue
+        positions=meta.positions(cid)
+        graph=_graph(positions,{n for n in positions if meta.node(cid,n)})
+        if socket not in graph or change.socket not in graph:
+            continue
+        released,cards=boards[cid]
+        wanted=desired_nodes(profile['characters'][cid])
+        route=_route(graph,released|set(cards)|wanted|{socket},
+                     change.socket)
+        if not route or socket not in route:
+            continue
+        # Prefer a farther endpoint along the missing branch, with
+        # more requested nodes on a plausible route to it.
+        distance=route.index(change.socket)-route.index(socket)
+        coverage=len(set(route)&wanted)
+        choices.append(((distance,coverage,len(route),cid,change.socket),change,socket))
+    if not choices:
+        return None
+    _,change,socket=max(choices,key=lambda item:item[0])
+    return change,socket
+
+
+def verify_later_target(batch,socket,before,after,meta,profile):
+    """Verify target and missing connector were both unlocked, plus route nodes.
+
+    All new nodes must be in known master data and connected to the old
+    root component. No unrelated boards, equipped cards or released
+    nodes can change. Return additional nodes outside the JSON.
+    """
+    before_uid,before_owned,old=live_state(before)
+    after_uid,after_owned,new=live_state(after)
+    if (before_uid!=after_uid or before_owned!=after_owned
+        or set(old)!=set(new)):
+        return False,set(),set(),'User, inventory, or board list changed'
+    cid=batch.character
+    if batch.kind!='release' or len(batch.nodes)!=1 or cid not in old:
+        return False,set(),set(),'Invalid later-node probe'
+    if any(old[k]!=new[k] for k in old if k!=cid):
+        return False,set(),set(),'An unrelated Holomem board changed'
+    old_nodes,old_cards=old[cid]
+    new_nodes,new_cards=new[cid]
+    added=new_nodes-old_nodes
+    if (new_cards!=old_cards or old_nodes-new_nodes):
+        return False,set(),set(),'Equipped cards changed or existing nodes were removed'
+    if not batch.nodes[0] in added:
+        return False,set(),set(),'Target node was not unlocked'
+    if socket not in new_nodes and socket not in new_cards:
+        return False,set(),set(),'Required connector socket was not unlocked'
+    if len(added)>120:
+        return False,set(),set(),'Unexpectedly many nodes were unlocked'
+    positions=meta.positions(cid)
+    valid={n for n in positions if meta.node(cid,n)}
+    if not added <= valid:
+        return False,set(),set(),'Unknown nodes unlocked by server'
+    from board_checks import reachable
+    connected=reachable(positions,old_nodes|set(old_cards)|added|{'S-001'})
+    if not added <= connected:
+        return False,set(),set(),'New path nodes are not connected in known board geometry'
+    outside=added-desired_nodes(profile['characters'][cid])
+    return True,added,outside,''
+
+
 def apply_nodes(profile, snapshot, meta, region, uid, approved, read, modify,
                 cancelled=lambda:False, progress=lambda *_:None, *,
-                server_check=False, batch_size=10, auto_routes=False):
+                server_check=False, batch_size=10, auto_routes=False,
+                later_node_probe=False):
     """Use native multi-node RPC batches; optional route-first ordering.
 
     Importantly, the in-game GUI's automatic routing does not prove that the
@@ -165,6 +248,9 @@ def apply_nodes(profile, snapshot, meta, region, uid, approved, read, modify,
         raise ValueError(f'Batch size must be between 1 and {MAX_NODE_BATCH}')
     pending={key(c) for c in node_changes(approved)}
     total=len(pending)
+    working_profile=deepcopy(profile) if later_node_probe else profile
+    probed_branches=set()
+    extra_route_nodes={}
     data=read()
     if live_state(data)!=live_state(snapshot) or live_state(data)[0]!=uid:
         return BatchResult(data,0,total,'Account, cards or boards changed; compare again.',True)
@@ -174,12 +260,70 @@ def apply_nodes(profile, snapshot, meta, region, uid, approved, read, modify,
     while pending:
         if cancelled():
             return BatchResult(data,applied,total,'Cancelled between verified batches.')
+        # Exactly one speculative request per Apply All invocation; if it
+        # succeeds, resume normal connected batches. A second missing socket
+        # requires another explicit confirmation in a new run.
+        if later_node_probe and not probed_branches:
+            candidate=later_target_candidate(
+                working_profile,data,meta,region,pending,probed_branches)
+            if candidate:
+                remote,socket=candidate
+                probed_branches.add((remote.character,socket))
+                target_batch=NodeBatch(remote.character,'release',(remote.socket,))
+                try:
+                    modify(target_batch)
+                except Exception as exc:
+                    return BatchResult(
+                        data,applied,total,
+                        f'Experimental later-node RPC rejected for '
+                        f'{remote.character}/{remote.socket} behind {socket}: '
+                        f'{_safe_rpc_error(exc)}. The in-game auto-route may '
+                        'not be supported by this RPC. Compare with game; '
+                        'no automatic retry.',True,profile=working_profile)
+                try:
+                    updated=read()
+                except Exception as exc:
+                    return BatchResult(
+                        data,applied,total,
+                        f'Experimental later-node RPC was sent, but readback '
+                        f'failed: {_safe_rpc_error(exc)}. Compare again; '
+                        'no automatic retry.',True,profile=working_profile)
+                try:
+                    ok,added,extras,problem=verify_later_target(
+                        target_batch,socket,data,updated,meta,working_profile)
+                except Exception as exc:
+                    return BatchResult(
+                        updated,applied,total,
+                        f'Experimental later-node verification raised '
+                        f'{_safe_rpc_error(exc)}. Compare again; no retry.',
+                        True,profile=working_profile)
+                if (not ok or
+                    updated.get('masterVersion')!=data.get('masterVersion')):
+                    return BatchResult(
+                        updated,applied,total,
+                        f'Experimental later-node result unexpected for '
+                        f'{remote.character}/{remote.socket}: '
+                        f'{problem or "master version changed"}. Compare '
+                        'again; no automatic retry.',True,profile=working_profile)
+                if extras:
+                    board=working_profile['characters'][remote.character]
+                    board['selectedNodeIds']=sorted(
+                        set(board['selectedNodeIds'])|extras)
+                    extra_route_nodes.setdefault(remote.character,set()).update(extras)
+                fulfilled={k for k in pending
+                           if k[0]=='release' and
+                           k[1]==remote.character and k[2] in added}
+                pending.difference_update(fulfilled)
+                applied+=len(fulfilled)
+                data=updated
+                progress(applied,total,target_batch)
+                continue
         # Apply All must not guess disconnected prerequisites. The optional
         # game-validation override remains useful for explicitly confirmed
         # single-node tests, but batches only send locally connected nodes.
         # This prevents gRPC INVALID_ARGUMENT on isolated outer branches
         # (e.g. Luna Y-009 before connector S-004).
-        changes,_,_=checked_plan(profile,data,meta,region,server_check=False)
+        changes,_,_=checked_plan(working_profile,data,meta,region,server_check=False)
         actual={key(c):c for c in node_changes(changes)}
         if set(actual)!=pending:
             return BatchResult(data,applied,total,
@@ -191,7 +335,7 @@ def apply_nodes(profile, snapshot, meta, region, uid, approved, read, modify,
             # establish a path needed by unfinished node unlocks.
             ready=[c for c in ready if c.kind=='release']
         if not ready:
-            lines,counts=blocked_report(profile,data,meta,actual.values())
+            lines,counts=blocked_report(working_profile,data,meta,actual.values())
             summary=[]
             if counts['missing_path']:
                 summary.append(f"{counts['missing_path']} have possible missing path nodes in JSON")
@@ -210,7 +354,11 @@ def apply_nodes(profile, snapshot, meta, region, uid, approved, read, modify,
                 reason+=' Optional game path validation may help.'
             if lines:
                 reason+=' Example: '+lines[0]
-            return BatchResult(data,applied,total,reason)
+            if extra_route_nodes:
+                count=sum(len(nodes) for nodes in extra_route_nodes.values())
+                reason+=f' {count} extra route node(s) retained in this session only.'
+            return BatchResult(data,applied,total,reason,
+                               profile=working_profile if later_node_probe else None)
 
         # First resolve any currently eligible connector socket purchases.
         # This is a separate ReleaseNode with exactly one S-002/3/4 ID;
@@ -220,12 +368,12 @@ def apply_nodes(profile, snapshot, meta, region, uid, approved, read, modify,
         if socket_ready:
             selected=[min(socket_ready,key=lambda c:(c.character,c.socket))]
         else:
-            route=_route_batch(profile,data,meta,region,pending,batch_size) if auto_routes else None
+            route=_route_batch(working_profile,data,meta,region,pending,batch_size) if auto_routes else None
             if route:
                 selected=route
             else:
                 strict=[c for c in ready if preflight(c,meta,data,region).ready]
-                selected=_make_batch(profile,data,meta,region,pending,strict or ready,batch_size)
+                selected=_make_batch(working_profile,data,meta,region,pending,strict or ready,batch_size)
         batch=NodeBatch(selected[0].character,selected[0].kind,
                         tuple(c.socket for c in selected))
         if cancelled():
@@ -263,9 +411,16 @@ def apply_nodes(profile, snapshot, meta, region, uid, approved, read, modify,
         pending.difference_update(key(c) for c in selected)
         applied+=len(selected)
         progress(applied,total,batch)
-    return BatchResult(data,applied,total,
-        'All confirmed node changes verified using connected route batches.'
-        if auto_routes else 'All confirmed node changes verified in bounded RPC batches.')
+    reason=('All confirmed node changes verified using connected route batches.'
+            if auto_routes else
+            'All confirmed node changes verified in bounded RPC batches.')
+    if extra_route_nodes:
+        count=sum(len(nodes) for nodes in extra_route_nodes.values())
+        reason+=(f' Game-selected paths unlocked {count} extra node(s) '
+                 'outside the JSON. They are retained for this session '
+                 'only; re-export your preset to preserve them.')
+    return BatchResult(data,applied,total,reason,
+                       profile=working_profile if later_node_probe else None)
 
 
 def reset_plan(profile, data, meta, region):

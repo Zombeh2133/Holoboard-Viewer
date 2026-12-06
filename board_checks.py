@@ -64,7 +64,7 @@ def costs(meta,cid,nid,data):
         result.append(('Board points',int(row[3]),None if points is None or not pid else points.get(pid,0)))
     return result
 
-def preflight(change,meta,data,region,*,server_check=False):
+def preflight(change,meta,data,region,*,server_check=False,remote_target=False):
     if change.issue:return change
     from board_import import live_state
     _,_,boards=live_state(data)
@@ -120,12 +120,16 @@ def preflight(change,meta,data,region,*,server_check=False):
                 issue=('Empty connector socket activation requires in-game action; '
                        'ReleaseNode was rejected for S-004 (gRPC 3). '
                        'Unlock in game, then Compare with game')
-            if not issue:
+            # Only the explicitly enabled one-target auto-route experiment
+            # can ask the game to resolve a missing connector prerequisite.
+            # All hard requirements above still apply, and connector socket
+            # nodes themselves remain blocked for ReleaseNode.
+            if not issue and not remote_target:
                 from board_paths import required_locked_socket
                 socket=required_locked_socket(data,meta,cid,nid)
                 if socket:
                     issue=f'Unlock requires connector socket {socket} first'
-            if not issue and not server_check and nid not in reachable(pos,active|{nid}):
+            if not issue and not (server_check or remote_target) and nid not in reachable(pos,active|{nid}):
                 issue='Unlock requires a connected neighboring node'
     return replace(change,issue=issue) if issue else change
 
