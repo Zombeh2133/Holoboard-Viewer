@@ -98,7 +98,11 @@ class CompareTests(unittest.TestCase):
         changes=plan(p,d)[0]
         self.assertFalse(any(c.socket=='S-002' for c in changes))
         del p['characters'][CID]['connectCards']['S-002']
-        self.assertFalse(any(c.socket=='S-002' for c in plan(p,d)[0]))
+        # Removing the socket from the desired profile now resets the socket
+        # and its equipped card, without requiring a separate unlink RPC.
+        changes=plan(p,d)[0]
+        self.assertEqual([(c.kind,c.socket) for c in changes if c.socket=='S-002'],
+                         [('reset','S-002')])
     def test_metadata_and_downgrade(self):
         import copy
         m,p,d=fixture()

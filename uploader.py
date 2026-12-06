@@ -339,18 +339,18 @@ class App:
         if occupied:
             preview=', '.join(occupied[:8])
             if len(occupied)>8:preview+=f' (+{len(occupied)-8} more)'
-            occupied_note=f'\n{len(occupied)} non-root connector cards are equipped: {preview}\nThese may need manual removal if the game refuses a socket reset.\n'
+            occupied_note=f'\n{len(occupied)} equipped non-root connector socket(s) are reset targets: {preview}\nResetNode removes both the socket unlock and its equipped card when accepted by the game.\n'
         blockers='\n'.join(meta.name(cid)+': '+reason for cid,reason in blocked.items())
         if not groups:
-            messagebox.showinfo('Reset all nodes',blockers or 'All live boards already have no non-root nodes to reset.')
+            messagebox.showinfo('Reset all nodes',blockers or 'All live boards already have no non-root nodes or equipped non-root sockets to reset.')
             return
         total=sum(len(g.nodes) for g in groups)
         scope='\n'.join(f'{meta.name(g.character)}: {len(g.nodes)} nodes' for g in groups[:10])
         if len(groups)>10:scope+=f'\n… and {len(groups)-10} more members'
         if len(blocked)>8:blockers='\n'.join(blockers.splitlines()[:8])+f'\n… and {len(blocked)-8} more; full details in the log'
         if not messagebox.askyesno('Confirm reset all nodes',
-            f'Account {uid} ({r.upper()})\nReset ALL {total} unlocked non-root nodes on {len(groups)} boards across the ENTIRE ACCOUNT, including members outside the JSON and nodes you intend to unlock again?\n\n{scope}\n\n'
-            'Equipped connectors do NOT protect their nodes. ResetNode may detach cards automatically but may also refuse a socket reset. The tool has no verified connector-detach RPC. Root S-001 cannot be node-reset.\n'
+            f'Account {uid} ({r.upper()})\nReset ALL {total} unlocked non-root nodes / occupied sockets on {len(groups)} boards across the ENTIRE ACCOUNT, including members outside the JSON and nodes you intend to unlock again?\n\n{scope}\n\n'
+            'ResetNode resets targeted socket nodes AND detaches their equipped connector cards. Occupied sockets are targeted even when absent from released node IDs. The central S-001 socket/card are preserved. No ConnectNode writes are sent. Server rejection or unexpected results stop the batch.\n'
             + occupied_note
             + ('\nBoards blocked by metadata/region:\n'+blockers+'\n' if blockers else '')
             + '\nRefunds and reset behavior are not guaranteed. Each board is verified; the app stops on unexpected results. No automatic rollback or retry. This does not apply the JSON afterwards.\n\nProceed with the reset?'):

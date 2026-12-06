@@ -80,9 +80,9 @@ def plan(profile,data):
         # its ID from releasedSkillTreeNodeGroupIds.
         existing=(released | set(current)) - {'S-001'}
         additions=target-existing
-        # A connector without a released-node entry is not safely resettable:
-        # only reset IDs explicitly reported as released by the game.
-        removals=(released-{'S-001'})-target
+        # ResetNode detaches an equipped card as well as resetting its socket,
+        # even if the socket was not separately listed as released.
+        removals=existing-target
         node_add+=len(additions);node_remove+=len(removals)
         for n in sorted(additions):
             changes.append(Change(cid,n,'Locked','Unlocked','No live board for character' if live is None else '',kind='release'))
@@ -125,7 +125,7 @@ def verify_change(change,before,after):
     if change.character not in new:raise ValueError('Board missing during verification')
     released,cards=new[change.character]
     if change.kind=='release':ok=change.socket in released
-    elif change.kind=='reset':ok=change.socket not in released
+    elif change.kind=='reset':ok=change.socket not in released and change.socket not in cards
     else:raise ValueError('Unknown operation')
     expected_nodes,expected_cards=old[change.character]
     expected_nodes=set(expected_nodes);expected_cards=dict(expected_cards)
@@ -133,10 +133,9 @@ def verify_change(change,before,after):
         expected_nodes.add(change.socket)
     elif change.kind=='reset':
         expected_nodes.discard(change.socket)
-        # ResetNode may detach the connector at this socket as a game-side effect.
-        # Never send a connector write or accept card changes at unrelated sockets.
-        if change.socket in expected_cards and change.socket not in cards:
-            del expected_cards[change.socket]
+        # Require the paired card to be detached. Unrelated socket cards
+        # must remain unchanged, and the root is never a reset target.
+        expected_cards.pop(change.socket,None)
     collateral=[]
     for cid in sorted(set(old)|set(new)):
         expected=(expected_nodes,expected_cards) if cid==change.character else old.get(cid)

@@ -83,17 +83,18 @@ def apply_nodes(profile, snapshot, meta, region, uid, approved, read, modify,
 
 
 def reset_plan(profile, data, meta, region):
-    """Target every unlocked non-root node across the live account.
+    """Target unlocked nodes and occupied non-root socket IDs account-wide.
 
-    Connector occupancy never excludes a node; connector writes are manual.
-    The profile argument is retained for compatibility with callers.
+    ResetNode detaches the card from a reset socket as a game-side effect.
+    An occupied socket is a reset target even if missing from released IDs.
+    The root S-001 is never reset.
     """
     from board_import import ResetGroup, NODE, CHAR
     _,_,boards=live_state(data)
     groups=[]
     skipped={}
     for cid,(nodes,cards) in sorted(boards.items()):
-        targets=nodes-{'S-001'}
+        targets=(nodes|set(cards))-{'S-001'}
         if not targets:
             continue
         if region.lower()=='jp':
@@ -142,19 +143,19 @@ def reset_all_nodes(profile, snapshot, meta, region, uid, approved, read, modify
         if actual is None:
             return BatchResult(updated,applied,total,'Board missing after reset; stopped. Compare again.',True)
         actual_nodes,actual_cards=actual
-        # The game may automatically detach cards from reset sockets.
-        # Allow removals at targeted sockets only, never swaps or other board changes.
-        cards_ok=all(cards.get(s)==card for s,card in actual_cards.items()) and all(
-            s in group.nodes for s in cards if s not in actual_cards
-        )
+        # The observed ResetNode behavior clears both the node and any card
+        # on each targeted socket. Require that full effect; never silently
+        # treat a still-equipped target as a successful reset.
+        expected_cards={socket:card for socket,card in cards.items()
+                        if socket not in group.nodes}
         expected=dict(boards)
-        expected[group.character]=(nodes-set(group.nodes),actual_cards)
-        if (new_uid!=old_uid or new_owned!=owned or not cards_ok or new_boards!=expected
+        expected[group.character]=(nodes-set(group.nodes),expected_cards)
+        if (new_uid!=old_uid or new_owned!=owned or new_boards!=expected
             or updated.get('masterVersion')!=data.get('masterVersion')):
             return BatchResult(updated,applied,total,'Unexpected reset result; stopped. Compare again.',True)
         data=updated
         applied+=len(group.nodes)
-    reason='All approved node resets verified. Original preset comparison refreshed.'
+    reason='All approved node/socket resets and connector detachments verified. Original preset comparison refreshed.'
     if blocked:
         reason+=' '+str(len(blocked))+' board(s) skipped due to metadata or region checks.'
     remaining=[f'{cid}/{socket}' for cid,(_,cards) in live_state(data)[2].items()

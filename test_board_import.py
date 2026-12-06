@@ -82,6 +82,28 @@ class Tests(unittest.TestCase):
         reset=next(c for c in changes if c.kind=='reset')
         self.assertEqual(reset.socket,'S-002')
         self.assertTrue(reset.ready)
+    def test_single_reset_of_occupied_unreleased_socket_detaches_card(self):
+        import copy
+        from board_import import verify_change
+        p,d=fixture()
+        board=d['userCharacterSkillTreeList'][0]
+        board['connectedSkillTreeNodeGroupIds'].append('S-002')
+        board['connectedSkillTreeNodeCardIds'].append(B)
+        self.assertNotIn('S-002',board['releasedSkillTreeNodeGroupIds'])
+        changes,adds,removes=plan(p,d)
+        self.assertEqual((adds,removes),(0,1))
+        reset=next(c for c in changes if c.kind=='reset' and c.socket=='S-002')
+        self.assertTrue(reset.ready)
+        updated=copy.deepcopy(d)
+        row=updated['userCharacterSkillTreeList'][0]
+        row['connectedSkillTreeNodeGroupIds'].remove('S-002')
+        row['connectedSkillTreeNodeCardIds'].remove(B)
+        self.assertEqual(verify_change(reset,d,updated),(True,[]))
+        # No card detachment means the operation was NOT verified.
+        ok,collateral=verify_change(reset,d,d)
+        self.assertFalse(ok)
+        self.assertTrue(collateral)
+
     def test_rpc_and_verification(self):
         import copy
         from board_import import rpc_request,verify_change
