@@ -480,6 +480,20 @@ class ManualConnectorNoticeTests(unittest.TestCase):
         self.assertIn('Compare with game',notice)
         self.assertEqual(app.manual_connector_message({}),'')
 
+    def test_connector_notice_when_socket_is_explicit_in_json(self):
+        from uploader import App
+        from board_paths import suggest_required_socket_unlocks
+        from board_metadata import Metadata
+        m,p,d,luna=MissingConnectorPathTests().luna_case()
+        p['characters'][luna]['selectedNodeIds'].append('S-004')
+        changes=checked_plan(p,d,m,'us')[0]
+        app=object.__new__(App)
+        app.meta=m
+        missing=app.blocked_connector_map(changes)
+        self.assertEqual(missing,{luna:('S-004',)})
+        self.assertIn('MANUALLY',app.manual_connector_message(missing))
+        self.assertIn('S-004',app.manual_connector_message(missing))
+
     def test_failed_distant_node_experiment_is_removed(self):
         from inspect import signature
         from board_batch import apply_nodes
