@@ -213,7 +213,7 @@ class NativeBatchTests(unittest.TestCase):
         after['userCharacterSkillTreeList'][0]['connectedSkillTreeNodeCardIds'][0]='card-evil'
         self.assertFalse(verify_batch(batch,d,after)[0])
 
-class AutoRouteTests(unittest.TestCase):
+class ConnectedRouteBatchTests(unittest.TestCase):
     def setup_case(self):
         m,p,d=fixture()
         p['characters'][CID]['selectedNodeIds']=['B-001','B-002','B-003']
@@ -222,89 +222,101 @@ class AutoRouteTests(unittest.TestCase):
         d['userProfile']['exp']=max(x[1] for x in m.data['levels'])
         return m,p,d
 
-    def execute(self,m,p,d,*,route_nodes=None,mutator=None):
+    def execute(self,m,p,d,*,batch_size=10,mutator=None):
         state=copy.deepcopy(d)
         calls=[]
         def modify(batch):
             calls.append(batch)
             board=state['userCharacterSkillTreeList'][0]
-            self.assertEqual(batch.kind,'release')
-            self.assertEqual(len(batch.nodes),1)
-            for node in (route_nodes or ('B-002','B-003')):
-                board['releasedSkillTreeNodeGroupIds'].append(node)
+            for node in batch.nodes:
+                if batch.kind=='release':
+                    board['releasedSkillTreeNodeGroupIds'].append(node)
+                else:
+                    board['releasedSkillTreeNodeGroupIds'].remove(node)
             if mutator:
                 mutator(state)
-        approved=checked_plan(p,d,m,'us',server_check=True)[0]
+        approved=checked_plan(p,d,m,'us')[0]
         result=apply_nodes(p,d,m,'us','test',approved,lambda:copy.deepcopy(state),
-                           modify,server_check=True,auto_routes=True)
+                           modify,auto_routes=True,batch_size=batch_size)
         return result,calls,state
 
-    def test_one_distant_target_unlocks_multiple_desired_nodes(self):
+    def test_explicit_connected_route_in_one_release_rpc(self):
         m,p,d=self.setup_case()
         result,calls,state=self.execute(m,p,d)
         self.assertFalse(result.uncertain,result.reason)
-        self.assertEqual(calls,[NodeBatch(CID,'release',('B-003',))])
+        self.assertEqual(calls,[NodeBatch(CID,'release',('B-002','B-003'))])
         self.assertEqual(result.applied,2)
         self.assertEqual(result.total,2)
-        self.assertEqual(result.profile['characters'][CID]['selectedNodeIds'],
-                         ['B-001','B-002','B-003'])
         self.assertEqual(set(state['userCharacterSkillTreeList'][0]['releasedSkillTreeNodeGroupIds']),
                          {'S-001','B-001','B-002','B-003'})
 
-    def test_outside_json_path_node_is_preserved_in_session_only(self):
+    def test_batch_size_limits_path(self):
+        m,p,d=self.setup_case()
+        p['characters'][CID]['selectedNodeIds']=[
+            'B-001','B-002','B-003','B-004','B-005','B-006','B-007']
+        result,calls,_=self.execute(m,p,d,batch_size=2)
+        self.assertFalse(result.uncertain,result.reason)
+        self.assertEqual(result.applied,6)
+        self.assertGreaterEqual(len(calls),3)
+        self.assertTrue(all(1<=len(b.nodes)<=2 for b in calls))
+
+    def test_never_purchases_unapproved_intermediate_nodes(self):
         m,p,d=self.setup_case()
         p['characters'][CID]['selectedNodeIds']=['B-001','B-003']
         before=copy.deepcopy(p)
         result,calls,_=self.execute(m,p,d)
-        self.assertFalse(result.uncertain,result.reason)
-        self.assertEqual(len(calls),1)
-        self.assertEqual(result.applied,1)
-        self.assertEqual(result.total,1)
+        self.assertFalse(result.uncertain)
+        self.assertEqual(calls,[])
+        self.assertEqual(result.applied,0)
+        self.assertIn('remaining',result.reason)
         self.assertEqual(p,before)
-        self.assertIn('B-002',result.profile['characters'][CID]['selectedNodeIds'])
-        self.assertIn('1 additional',result.reason)
 
-    def test_unrelated_branch_unlock_stops_without_retry(self):
+    def test_write_rejection_reports_stage_and_target_without_retry(self):
         m,p,d=self.setup_case()
-        p['characters'][CID]['selectedNodeIds']=['B-003']
-        # B-004 is beyond the requested target rather than on a route to it.
-        result,calls,state=self.execute(m,p,d,route_nodes=('B-002','B-003','B-004'))
-        self.assertTrue(result.uncertain)
-        self.assertEqual(result.applied,0)
-        self.assertEqual(len(calls),1)
-        self.assertIn('Extra nodes',result.reason)
-        self.assertIn('B-004',state['userCharacterSkillTreeList'][0]['releasedSkillTreeNodeGroupIds'])
-
-    def test_unexpected_other_member_change_stops(self):
-        m,p,d=self.setup_case()
-        other=copy.deepcopy(d['userCharacterSkillTreeList'][0])
-        other['characterId']='chr-00002'
-        d['userCharacterSkillTreeList'].append(other)
-        def external(state):
-            state['userCharacterSkillTreeList'][1]['releasedSkillTreeNodeGroupIds'].append('R-001')
-        result,calls,_=self.execute(m,p,d,mutator=external)
-        self.assertTrue(result.uncertain)
-        self.assertEqual(result.applied,0)
-        self.assertEqual(len(calls),1)
-
-    def test_game_does_not_backfill_target_only_then_completes_remaining(self):
-        m,p,d=self.setup_case()
-        state=copy.deepcopy(d)
         calls=[]
         def modify(batch):
             calls.append(batch)
-            row=state['userCharacterSkillTreeList'][0]['releasedSkillTreeNodeGroupIds']
-            if batch.nodes==('B-003',):
-                row.append('B-003')
-            else:
-                row.append(batch.nodes[0])
-        approved=checked_plan(p,d,m,'us',server_check=True)[0]
-        result=apply_nodes(p,d,m,'us','test',approved,lambda:copy.deepcopy(state),modify,
-                           server_check=True,auto_routes=True)
-        # When the game refuses a free-floating target as a real route,
-        # no additional writes should be sent.
+            raise RuntimeError('failure with private opaque token value')
+        approved=checked_plan(p,d,m,'us')[0]
+        result=apply_nodes(p,d,m,'us','test',approved,lambda:copy.deepcopy(d),
+                           modify,auto_routes=True)
         self.assertTrue(result.uncertain)
         self.assertEqual(len(calls),1)
+        self.assertEqual(result.applied,0)
+        self.assertIn('RPC write failed',result.reason)
+        self.assertIn('B-002',result.reason)
+        self.assertIn('RuntimeError',result.reason)
+        self.assertNotIn('private opaque',result.reason)
+
+    def test_failed_followup_read_distinguished_from_write_failure(self):
+        m,p,d=self.setup_case()
+        calls=[]
+        reads=0
+        def read():
+            nonlocal reads
+            reads+=1
+            if reads>=2:raise TimeoutError('request timed out with sensitive data')
+            return copy.deepcopy(d)
+        def modify(batch):calls.append(batch)
+        approved=checked_plan(p,d,m,'us')[0]
+        result=apply_nodes(p,d,m,'us','test',approved,read,modify,
+                           auto_routes=True)
+        self.assertTrue(result.uncertain)
+        self.assertEqual(len(calls),1)
+        self.assertIn('verification read failed',result.reason)
+        self.assertIn('TimeoutError',result.reason)
+        self.assertNotIn('sensitive data',result.reason)
+
+    def test_unrelated_node_addition_stops_without_retry(self):
+        m,p,d=self.setup_case()
+        def damage(state):
+            state['userCharacterSkillTreeList'][0]['releasedSkillTreeNodeGroupIds'].append('R-001')
+        result,calls,_=self.execute(m,p,d,mutator=damage)
+        self.assertTrue(result.uncertain)
+        self.assertEqual(result.applied,0)
+        self.assertEqual(len(calls),1)
+        self.assertIn('Unexpected live board',result.reason)
+
 
 class ResetAllTests(unittest.TestCase):
     def setup_case(self):
