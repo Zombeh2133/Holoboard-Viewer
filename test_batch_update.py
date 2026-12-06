@@ -350,7 +350,7 @@ class MissingConnectorPathTests(unittest.TestCase):
         rows,count=blocked_report(p,d,m,[preflight(target,m,d,'us')])
         self.assertEqual(count['missing_path'],1)
         self.assertIn('S-004',rows[0])
-        self.assertIn('Add missing path nodes',rows[0])
+        self.assertIn('unlock it manually in game',rows[0])
 
     def test_batch_does_not_send_disconnected_y009_even_if_server_check_enabled(self):
         from board_checks import checked_plan
@@ -366,41 +366,33 @@ class MissingConnectorPathTests(unittest.TestCase):
         self.assertEqual(writes,[])
         self.assertIn('connector socket S-004',result.reason)
 
-    def test_automatic_missing_socket_without_equipped_card_uses_own_rpc(self):
+    def test_missing_empty_socket_is_reported_not_sent_as_release_rpc(self):
         from board_paths import suggest_required_socket_unlocks
-        from board_checks import checked_plan
+        from board_checks import checked_plan, preflight
         m,p,d,luna=self.luna_case()
         original=copy.deepcopy(p)
-        augmented,auto=suggest_required_socket_unlocks(p,d,m)
+        augmented,required=suggest_required_socket_unlocks(p,d,m)
         self.assertEqual(p,original)
-        self.assertEqual(auto,{luna:('S-004',)})
-        self.assertEqual(augmented['characters'][luna]['connectCards'],{})
-        self.assertIn('S-004',augmented['characters'][luna]['selectedNodeIds'])
-        self.assertNotIn('Y-010',augmented['characters'][luna]['selectedNodeIds'])
+        self.assertEqual(augmented,p)
+        self.assertEqual(required,{luna:('S-004',)})
+        self.assertNotIn('S-004',augmented['characters'][luna]['selectedNodeIds'])
 
-        state=copy.deepcopy(d)
-        calls=[]
-        def modify(batch):
-            calls.append(batch)
-            board=state['userCharacterSkillTreeList'][0]
-            self.assertEqual(batch.kind,'release')
-            for node in batch.nodes:
-                board['releasedSkillTreeNodeGroupIds'].append(node)
-            self.assertEqual(board['connectedSkillTreeNodeGroupIds'],[])
-            self.assertEqual(board['connectedSkillTreeNodeCardIds'],[])
-
-        approved=checked_plan(augmented,d,m,'us')[0]
-        self.assertEqual({(c.socket,c.kind) for c in approved},
-                         {('S-004','release'),('Y-009','release')})
-        result=apply_nodes(augmented,d,m,'us','test',approved,
-                           lambda:copy.deepcopy(state),modify,
-                           batch_size=20,auto_routes=True)
-        self.assertFalse(result.uncertain,result.reason)
-        self.assertEqual(result.applied,2)
-        self.assertEqual(calls,[
-            NodeBatch(luna,'release',('S-004',)),
-            NodeBatch(luna,'release',('Y-009',))])
-        self.assertIn('S-004',state['userCharacterSkillTreeList'][0]['releasedSkillTreeNodeGroupIds'])
+        # Even if the JSON explicitly targets the socket, its wire operation
+        # is NOT assumed to be ReleaseNode just because proto accepts strings.
+        explicit=Change(luna,'S-004','Locked','Unlocked',kind='release')
+        for override in (False,True):
+            issue=preflight(explicit,m,d,'us',server_check=override).issue
+            self.assertIn('in-game action',issue)
+            p2=copy.deepcopy(p)
+            p2['characters'][luna]['selectedNodeIds'].append('S-004')
+            approved=checked_plan(p2,d,m,'us',server_check=override)[0]
+            sent=[]
+            result=apply_nodes(p2,d,m,'us','test',approved,lambda:copy.deepcopy(d),
+                               lambda batch:sent.append(batch),
+                               server_check=override,batch_size=20,auto_routes=True)
+            self.assertFalse(result.uncertain,result.reason)
+            self.assertEqual(result.applied,0)
+            self.assertEqual(sent,[])
 
     def test_automatic_socket_planner_skips_equipped_or_unlocked_socket(self):
         from board_paths import suggest_required_socket_unlocks
@@ -415,52 +407,42 @@ class MissingConnectorPathTests(unittest.TestCase):
                 board['connectedSkillTreeNodeCardIds'].append('card-example')
             augmented,auto=suggest_required_socket_unlocks(p,state,m)
             self.assertEqual(auto,{})
-            self.assertEqual(augmented,p)
+            self.assertIn('S-004',augmented['characters'][luna]['selectedNodeIds'])
+            self.assertEqual(p['characters'][luna]['selectedNodeIds'],
+                             ['Y-%03d'%n for n in range(1,10)])
 
-    def test_socket_is_always_separate_even_with_normal_batches(self):
+    def test_manual_socket_activation_then_compare_unblocks_dependent_node(self):
         from board_paths import suggest_required_socket_unlocks
-        from board_checks import checked_plan
+        from board_checks import checked_plan, preflight
         m,p,d,luna=self.luna_case()
-        augmented,auto=suggest_required_socket_unlocks(p,d,m)
-        state=copy.deepcopy(d)
-        writes=[]
+        augmented,required=suggest_required_socket_unlocks(p,d,m)
+        self.assertEqual(required,{luna:('S-004',)})
+        self.assertEqual(augmented,p)
+        self.assertIn('connector socket S-004',
+                      preflight(Change(luna,'Y-009','Locked','Unlocked',kind='release'),
+                                m,d,'us').issue)
+        # Simulate the in-game UI activating the empty connector socket;
+        # the user's next Compare with game sees it in the released list.
+        refreshed=copy.deepcopy(d)
+        refreshed['userCharacterSkillTreeList'][0]['releasedSkillTreeNodeGroupIds'].append('S-004')
+        session,missing=suggest_required_socket_unlocks(p,refreshed,m)
+        self.assertEqual(missing,{})
+        self.assertIn('S-004',session['characters'][luna]['selectedNodeIds'])
+        changes=checked_plan(session,refreshed,m,'us')[0]
+        self.assertEqual([(x.socket,x.kind) for x in changes],
+                         [('Y-009','release')])
+        self.assertTrue(changes[0].ready)
+        state=copy.deepcopy(refreshed)
+        sent=[]
         def modify(batch):
-            writes.append(batch)
-            board=state['userCharacterSkillTreeList'][0]
-            for node in batch.nodes:
-                board['releasedSkillTreeNodeGroupIds'].append(node)
-        approved=checked_plan(augmented,d,m,'us')[0]
-        result=apply_nodes(augmented,d,m,'us','test',approved,
+            sent.append(batch)
+            state['userCharacterSkillTreeList'][0]['releasedSkillTreeNodeGroupIds'].extend(batch.nodes)
+        result=apply_nodes(session,refreshed,m,'us','test',changes,
                            lambda:copy.deepcopy(state),modify,
-                           batch_size=10,auto_routes=False)
+                           batch_size=10,auto_routes=True)
         self.assertFalse(result.uncertain,result.reason)
-        self.assertEqual(writes,[
-            NodeBatch(luna,'release',('S-004',)),
-            NodeBatch(luna,'release',('Y-009',))])
-
-    def test_bridge_preview_includes_s004_and_unlocks_it_first(self):
-        from board_paths import suggest_bridges
-        from board_checks import checked_plan
-        m,p,d,luna=self.luna_case()
-        original=copy.deepcopy(p)
-        augmented,extra,unresolved=suggest_bridges(p,d,m)
-        self.assertEqual(unresolved,{})
-        self.assertIn('S-004',extra[luna])
-        self.assertEqual(p,original)
-        state=copy.deepcopy(d)
-        writes=[]
-        def modify(batch):
-            writes.append(batch)
-            board=state['userCharacterSkillTreeList'][0]
-            for node in batch.nodes:
-                board['releasedSkillTreeNodeGroupIds'].append(node)
-        approved=checked_plan(augmented,d,m,'us')[0]
-        result=apply_nodes(augmented,d,m,'us','test',approved,
-                           lambda:copy.deepcopy(state),modify,batch_size=5)
-        self.assertFalse(result.uncertain,result.reason)
-        self.assertEqual(result.applied,2)
-        self.assertEqual([n for batch in writes for n in batch.nodes],
-                         ['S-004','Y-009'])
+        self.assertEqual(result.applied,1)
+        self.assertEqual(sent,[NodeBatch(luna,'release',('Y-009',))])
 
     def test_blocked_luna_prevents_other_member_resets(self):
         from board_checks import checked_plan

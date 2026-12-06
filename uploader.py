@@ -287,12 +287,16 @@ class App:
             return ('compare',profile,region,data,meta,msg)
         self.task(job)
     def show(self,profile,region,data):
-        uid,_,self.boards=live_state(data);self.changes,add,remove=checked_plan(profile,data,self.meta,region,server_check=self.server_check.get());self.validated=(profile,region,uid)
+        # Preserve already-activated connector sockets needed by the target
+        # branch when displaying the diff; they must not appear as resets
+        # simply because the uploaded JSON omitted their socket IDs.
+        display_profile,missing_sockets_map=suggest_required_socket_unlocks(profile,data,self.meta)
+        uid,_,self.boards=live_state(data);self.changes,add,remove=checked_plan(display_profile,data,self.meta,region,server_check=self.server_check.get());self.validated=(profile,region,uid)
         self.changes=[c for c in self.changes if c.before!=c.after]
         self.snapshot=data;self.compare_profile=profile
         self.render_materials()
         self.table.delete(*self.table.get_children())
-        strict={ (c.kind,c.character,c.socket):c for c in checked_plan(profile,data,self.meta,region)[0] }
+        strict={ (c.kind,c.character,c.socket):c for c in checked_plan(display_profile,data,self.meta,region)[0] }
         for i,c in enumerate(self.changes):
             local=strict.get((c.kind,c.character,c.socket))
             status=c.issue or ('Game validation required — '+local.issue if local and local.issue else 'Ready — server checks apply')
@@ -304,12 +308,11 @@ class App:
         self.render_preview()
         nodes=sum(c.ready for c in self.changes)
         sockets=sum(c.ready and c.kind=='release' and c.socket.startswith('S-') for c in self.changes)
-        _,automatic=suggest_required_socket_unlocks(profile,data,self.meta)
-        missing_sockets=sum(len(nodes) for nodes in automatic.values())
-        self.status.set(f"{data.get('userProfile',{}).get('name','')} · {uid} · {region.upper()} | {add} JSON node additions, {remove} removals; {missing_sockets} additional mandatory connector socket(s) will be offered for Apply All")
-        self.note('Compared live nodes. Mandatory unlisted connector sockets are offered in the Apply All confirmation; no card placement is performed.')
-        strict_rows=checked_plan(profile,data,self.meta,region)[0]
-        blockers,totals=blocked_report(profile,data,self.meta,strict_rows)
+        missing_sockets=sum(len(nodes) for nodes in missing_sockets_map.values())
+        self.status.set(f"{data.get('userProfile',{}).get('name','')} · {uid} · {region.upper()} | {add} JSON node additions, {remove} removals; {missing_sockets} missing mandatory connector socket(s) need in-game activation")
+        self.note('Compared live nodes. Connector socket activation via ReleaseNode is unverified; missing sockets require in-game unlock and fresh comparison.')
+        strict_rows=checked_plan(display_profile,data,self.meta,region)[0]
+        blockers,totals=blocked_report(display_profile,data,self.meta,strict_rows)
         if totals['missing_path']:
             examples=[line for line in blockers if 'Missing required connector socket' in line]
             if examples:
@@ -402,9 +405,8 @@ class App:
         server_check=self.server_check.get()
         batch_size=int(self.batch_size.get())
         auto_routes=self.auto_routes.get()
-        # Always include missing mandatory connector SOCKET nodes, even when
-        # the uploaded JSON has no connectCards entry or equipped card.
-        # Extra purchases are prominently confirmed before any RPC.
+        # Direct ReleaseNode for an empty S-004 returned INVALID_ARGUMENT.
+        # Report mandatory sockets but never silently add them as write targets.
         profile,auto_sockets=suggest_required_socket_unlocks(original,snapshot,meta)
         extra={}
         unresolved={}
@@ -420,7 +422,7 @@ class App:
             messagebox.showwarning('Unlock path blocked',
                 'No connected node unlocks are eligible. Apply All will not try distant nodes or reset other sockets while those unlocks are blocked.\n\n'
                 + (first+'\n\n' if first else '')
-                + 'Enable Add missing path nodes, inspect the extra connector/path nodes in the confirmation, and apply again. Otherwise use Copy blocked node report. The game-validation override does not bypass this safety rule in Apply All.')
+                + 'Activate the required connector socket in the game first (no card is required), then Compare with game and Apply All again. The game-validation override does not bypass this safety rule.')
             return
         if not any(c.ready for c in approved):
             messagebox.showinfo('No eligible nodes',
@@ -442,12 +444,13 @@ class App:
             preview='\n'.join(details[:12])
             if len(details)>12:preview+=f'\n... and {len(details)-12} more'
             socket_note=(
-                f'\nMANDATORY CONNECTOR SOCKET UNLOCKS: {auto_socket_count}\n'
-                'These socket NODES were not in your JSON but are needed to reach desired branches. '
-                'Each socket is purchased via its OWN ReleaseNode RPC before its dependent nodes, '
-                'even with no connector card equipped. No card is installed.\n'
-                +preview+'\nThese extra node purchases consume resources and are only added to this session plan. '
-                'Re-export your board to retain them in the JSON.\n')
+                f'\nCONNECTOR SOCKETS REQUIRING MANUAL IN-GAME ACTIVATION: {auto_socket_count}\n'
+                'These socket nodes are missing from the JSON but required to reach desired branches. '
+                'The game rejected ReleaseNode for empty S-004 (gRPC 3), so this app will NOT attempt '
+                'to buy connector sockets with that unverified RPC. Other eligible node unlocks can proceed, '
+                'but dependent branches remain blocked until you activate the socket in the game and compare again.\n'
+                +preview+'\nDo not confuse an empty socket with an installed connector card. '
+                'No connector cards will be placed.\n')
         additions=''
         if extra_count:
             examples='\n'.join(
@@ -488,11 +491,12 @@ class App:
                     result.reason+=f' {extra_count} inferred bridge nodes were in this session plan only; update the original JSON before re-applying.'
                 if auto_socket_count and not result.uncertain:
                     _,_,live=live_state(result.data)
-                    verified=sum(
-                        nid in live[cid][0] or nid in live[cid][1]
+                    missing=sum(
+                        nid not in live[cid][0] and nid not in live[cid][1]
                         for cid,nodes in auto_sockets.items() if cid in live
                         for nid in nodes)
-                    result.reason+=f' {verified}/{auto_socket_count} mandatory connector socket unlock(s) verified; no connector cards placed.'
+                    if missing:
+                        result.reason+=f' {missing} mandatory connector socket(s) still require in-game activation; Compare with game after unlocking them.'
                 return result
             return ('batch',profile,region,with_account(region,op))
         self.task(job)

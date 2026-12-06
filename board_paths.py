@@ -131,11 +131,12 @@ def required_locked_socket(data,meta,cid,nid):
 
 
 def suggest_required_socket_unlocks(profile,data,meta):
-    """Add only mandatory, unowned connector SOCKET NODES to a session preset.
+    """Report mandatory sockets without authorizing unknown connector writes.
 
-    Connector node unlocks do not depend on a card being equipped. Never
-    modify connectCards or the uploaded JSON. Missing ordinary path nodes
-    remain handled by the separate opt-in bridge planner.
+    A direct ReleaseNode for an empty S-004 returned gRPC INVALID_ARGUMENT.
+    The client cannot currently reproduce the game's in-UI socket activation.
+    Return the original session profile unchanged and list sockets for manual
+    in-game activation; never silently add them as ReleaseNode targets.
     """
     augmented=deepcopy(profile)
     _,_,boards=live_state(data)
@@ -147,14 +148,30 @@ def suggest_required_socket_unlocks(profile,data,meta):
         released,cards=boards[cid]
         active=released|set(cards)|{'S-001'}
         required=set()
+        preserve=set()
+        # A manually activated empty socket is absent from the source JSON,
+        # but must be retained for all desired nodes beyond it. Otherwise
+        # Apply All would incorrectly propose resetting it after unlocking
+        # the outer branch.
+        pos=meta.positions(cid)
+        graph=_graph(pos,{n for n in pos if meta.node(cid,n)})
         for target in sorted(selected):
-            if target in active or target.startswith('S-'):
+            if target not in graph or target.startswith('S-'):
                 continue
-            socket=required_locked_socket(data,meta,cid,target)
-            if socket and socket not in selected and socket not in active:
-                required.add(socket)
+            for socket in ('S-002','S-003','S-004'):
+                if socket not in graph or socket in selected:
+                    continue
+                without={n:tuple(v for v in neighbours if v!=socket)
+                         for n,neighbours in graph.items() if n!=socket}
+                if _route(without,active,target):
+                    continue
+                if socket in active:
+                    preserve.add(socket)
+                else:
+                    required.add(socket)
+        if preserve:
+            board['selectedNodeIds']=sorted(set(board['selectedNodeIds'])|preserve)
         if required:
-            board['selectedNodeIds']=sorted(set(board['selectedNodeIds'])|required)
             additions[cid]=tuple(sorted(required))
     return augmented,additions
 
@@ -196,7 +213,7 @@ def blocked_report(profile,data,meta,changes):
             selected=desired_nodes(profile['characters'][change.character])
             if socket not in selected:
                 reason=(f'Missing required connector socket {socket} from JSON; '
-                        'enable Add missing path nodes, review extras, and apply again')
+                        'unlock it manually in game, then Compare with game')
                 missing+=1
             else:
                 reason=f'Waiting for connector socket {socket} to unlock first'
