@@ -4,7 +4,7 @@ from pathlib import Path
 from urllib.parse import urlsplit, urljoin
 from urllib.request import build_opener, HTTPRedirectHandler, Request
 
-VERSION = '0.2.4'
+VERSION = '0.2.5'
 DEFAULT_FEED = 'https://github.com/Zombeh2133/Holoboard-Viewer/releases/latest/download/update-manifest.json'
 MAX_EXE = 250 * 1024 * 1024
 APPDATA = Path(os.environ.get('LOCALAPPDATA') or Path.home())/'HoloboardViewer'
