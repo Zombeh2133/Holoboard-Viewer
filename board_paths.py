@@ -130,6 +130,35 @@ def required_locked_socket(data,meta,cid,nid):
     return None
 
 
+def suggest_required_socket_unlocks(profile,data,meta):
+    """Add only mandatory, unowned connector SOCKET NODES to a session preset.
+
+    Connector node unlocks do not depend on a card being equipped. Never
+    modify connectCards or the uploaded JSON. Missing ordinary path nodes
+    remain handled by the separate opt-in bridge planner.
+    """
+    augmented=deepcopy(profile)
+    _,_,boards=live_state(data)
+    additions={}
+    for cid,board in augmented['characters'].items():
+        if cid not in boards:
+            continue
+        selected=desired_nodes(board)
+        released,cards=boards[cid]
+        active=released|set(cards)|{'S-001'}
+        required=set()
+        for target in sorted(selected):
+            if target in active or target.startswith('S-'):
+                continue
+            socket=required_locked_socket(data,meta,cid,target)
+            if socket and socket not in selected and socket not in active:
+                required.add(socket)
+        if required:
+            board['selectedNodeIds']=sorted(set(board['selectedNodeIds'])|required)
+            additions[cid]=tuple(sorted(required))
+    return augmented,additions
+
+
 def describe_path_gap(profile,data,meta,cid,nid):
     """Explain local grid inference without claiming game prerequisites."""
     _,_,boards=live_state(data)

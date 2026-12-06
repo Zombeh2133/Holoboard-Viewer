@@ -67,7 +67,10 @@ def _make_batch(profile,data,meta,region,pending,candidates,batch_size):
     first=min(candidates,key=lambda c:_apply_order(c,meta))
     selected=[first]
     strict_first=preflight(first,meta,data,region).ready
-    if batch_size==1 or not strict_first:
+    # Connector socket nodes are always their OWN ReleaseNode RPC.
+    # The game accepts an empty socket; no connector card is placed.
+    if (batch_size==1 or not strict_first or
+        (first.kind=='release' and first.socket.startswith('S-'))):
         return selected
     hypothetical=deepcopy(data)
     _simulate_change(hypothetical,first,meta)
@@ -76,6 +79,9 @@ def _make_batch(profile,data,meta,region,pending,candidates,batch_size):
         possible=[c for c in node_changes(changes)
                   if c.ready and c.character==first.character
                   and c.kind==first.kind and key(c) in pending]
+        # Never combine a socket purchase with a normal node batch.
+        possible=[c for c in possible
+                  if not (c.kind=='release' and c.socket.startswith('S-'))]
         if not possible:
             break
         nxt=min(possible,key=lambda c:_apply_order(c,meta))
@@ -125,7 +131,7 @@ def _route_batch(profile,data,meta,region,pending,batch_size):
                 break
             selected.append(candidate)
             _simulate_change(hypothetical,candidate,meta)
-        if len(selected)<2:
+        if len(selected)<2 or any(c.socket.startswith('S-') for c in selected):
             continue
         # Prefer connected batches reaching their desired endpoint, then
         # maximize the number of nodes saved per RPC. Never exceed the cap.
@@ -206,12 +212,20 @@ def apply_nodes(profile, snapshot, meta, region, uid, approved, read, modify,
                 reason+=' Example: '+lines[0]
             return BatchResult(data,applied,total,reason)
 
-        route=_route_batch(profile,data,meta,region,pending,batch_size) if auto_routes else None
-        if route:
-            selected=route
+        # First resolve any currently eligible connector socket purchases.
+        # This is a separate ReleaseNode with exactly one S-002/3/4 ID;
+        # do not send a ConnectNode or equip any card.
+        socket_ready=[c for c in ready if c.kind=='release'
+                      and c.socket in ('S-002','S-003','S-004')]
+        if socket_ready:
+            selected=[min(socket_ready,key=lambda c:(c.character,c.socket))]
         else:
-            strict=[c for c in ready if preflight(c,meta,data,region).ready]
-            selected=_make_batch(profile,data,meta,region,pending,strict or ready,batch_size)
+            route=_route_batch(profile,data,meta,region,pending,batch_size) if auto_routes else None
+            if route:
+                selected=route
+            else:
+                strict=[c for c in ready if preflight(c,meta,data,region).ready]
+                selected=_make_batch(profile,data,meta,region,pending,strict or ready,batch_size)
         batch=NodeBatch(selected[0].character,selected[0].kind,
                         tuple(c.socket for c in selected))
         if cancelled():

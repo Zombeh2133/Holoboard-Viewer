@@ -8,7 +8,7 @@ from board_metadata import Metadata,COLORS
 from board_batch import apply_nodes,node_changes,reset_plan,reset_all_nodes
 from app_update import VERSION,check as check_app_update,install as install_app_update
 from board_checks import decode_balances,checked_plan,preflight,costs,level_for
-from board_paths import suggest_bridges,describe_path_gap,blocked_report
+from board_paths import suggest_bridges,suggest_required_socket_unlocks,describe_path_gap,blocked_report
 from metadata_refresh import load_cached,refresh
 
 ROOT=Path(__file__).resolve().parent
@@ -304,8 +304,10 @@ class App:
         self.render_preview()
         nodes=sum(c.ready for c in self.changes)
         sockets=sum(c.ready and c.kind=='release' and c.socket.startswith('S-') for c in self.changes)
-        self.status.set(f"{data.get('userProfile',{}).get('name','')} · {uid} · {region.upper()} | {add} node additions (including {sockets} eligible connector sockets), {remove} node removals ({nodes} eligible node operations)")
-        self.note('Compared live nodes, including connector sockets required by JSON. Cards are never installed or removed.')
+        _,automatic=suggest_required_socket_unlocks(profile,data,self.meta)
+        missing_sockets=sum(len(nodes) for nodes in automatic.values())
+        self.status.set(f"{data.get('userProfile',{}).get('name','')} · {uid} · {region.upper()} | {add} JSON node additions, {remove} removals; {missing_sockets} additional mandatory connector socket(s) will be offered for Apply All")
+        self.note('Compared live nodes. Mandatory unlisted connector sockets are offered in the Apply All confirmation; no card placement is performed.')
         strict_rows=checked_plan(profile,data,self.meta,region)[0]
         blockers,totals=blocked_report(profile,data,self.meta,strict_rows)
         if totals['missing_path']:
@@ -400,11 +402,14 @@ class App:
         server_check=self.server_check.get()
         batch_size=int(self.batch_size.get())
         auto_routes=self.auto_routes.get()
-        profile=original
+        # Always include missing mandatory connector SOCKET nodes, even when
+        # the uploaded JSON has no connectCards entry or equipped card.
+        # Extra purchases are prominently confirmed before any RPC.
+        profile,auto_sockets=suggest_required_socket_unlocks(original,snapshot,meta)
         extra={}
         unresolved={}
         if self.bridge_mode.get():
-            profile,extra,unresolved=suggest_bridges(original,snapshot,meta)
+            profile,extra,unresolved=suggest_bridges(profile,snapshot,meta)
         # Apply All intentionally uses strict local connectivity even if the
         # user enabled server validation for experimental single-node writes.
         approved=node_changes(checked_plan(profile,snapshot,meta,region,
@@ -424,6 +429,25 @@ class App:
         unlocks=sum(c.kind=='release' for c in approved)
         resets=len(approved)-unlocks
         extra_count=sum(len(nodes) for nodes in extra.values())
+        auto_socket_count=sum(len(nodes) for nodes in auto_sockets.values())
+        socket_note=''
+        if auto_socket_count:
+            details=[]
+            for cid,nodes in sorted(auto_sockets.items()):
+                for node in nodes:
+                    budget=', '.join(
+                        f'{need} {name} (available: {have if have is not None else "unknown"})'
+                        for name,need,have in costs(meta,cid,node,snapshot))
+                    details.append(f'{meta.name(cid)} ({cid}) / {node}: '+(budget or 'Costs unavailable'))
+            preview='\n'.join(details[:12])
+            if len(details)>12:preview+=f'\n... and {len(details)-12} more'
+            socket_note=(
+                f'\nMANDATORY CONNECTOR SOCKET UNLOCKS: {auto_socket_count}\n'
+                'These socket NODES were not in your JSON but are needed to reach desired branches. '
+                'Each socket is purchased via its OWN ReleaseNode RPC before its dependent nodes, '
+                'even with no connector card equipped. No card is installed.\n'
+                +preview+'\nThese extra node purchases consume resources and are only added to this session plan. '
+                'Re-export your board to retain them in the JSON.\n')
         additions=''
         if extra_count:
             examples='\n'.join(
@@ -439,7 +463,7 @@ class App:
                 f'{meta.name(cid)} ({reason})' for cid,reason in list(unresolved.items())[:5])+'\n'
         if not messagebox.askyesno('Confirm all node changes',
             f'Account {uid} ({region.upper()})\n\n{unlocks} unlocks and {resets} resets across the planned nodes.\n'
-            +additions+unresolved_note+
+            +socket_note+additions+unresolved_note+
             'Only node writes are sent. Connectors are always manual; resetting occupied sockets may detach them automatically.\n'
             'Board coordinates are an estimate, and the game can reject an inferred path. Materials may be consumed. Refunds are not guaranteed.\n'
             + ('Let game validate uncertain paths applies to individual node tests only; Apply All still requires locally connected paths.\n' if server_check else '')
@@ -462,6 +486,13 @@ class App:
                     server_check=server_check,batch_size=batch_size,auto_routes=auto_routes)
                 if extra_count:
                     result.reason+=f' {extra_count} inferred bridge nodes were in this session plan only; update the original JSON before re-applying.'
+                if auto_socket_count and not result.uncertain:
+                    _,_,live=live_state(result.data)
+                    verified=sum(
+                        nid in live[cid][0] or nid in live[cid][1]
+                        for cid,nodes in auto_sockets.items() if cid in live
+                        for nid in nodes)
+                    result.reason+=f' {verified}/{auto_socket_count} mandatory connector socket unlock(s) verified; no connector cards placed.'
                 return result
             return ('batch',profile,region,with_account(region,op))
         self.task(job)
