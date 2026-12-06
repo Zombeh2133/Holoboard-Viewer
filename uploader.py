@@ -627,7 +627,12 @@ def offline_smoke_test(marker):
     try:
         app=App(root)
         assert app.meta.positions('chr-00001')
-        assert len(app.tabs.tabs())==2
+        assert len(app.tabs.tabs())==3
+        assert app.tabs.tab(app.log_tab,'text')=='Activity log'
+        app.note('Smoke test log message')
+        assert 'Smoke test log message' in app.log.get('1.0','end-1c')
+        app.clear_log()
+        assert not app.log.get('1.0','end-1c')
         assert app.reset_all.cget('text')=='Reset all nodes'
         assert app.batch_combo.get()=='10'
         assert not app.auto_routes.get()
