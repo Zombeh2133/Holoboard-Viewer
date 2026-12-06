@@ -79,7 +79,10 @@ def plan(profile,data):
         # An equipped socket is already active even when the exporter omits
         # its ID from releasedSkillTreeNodeGroupIds.
         existing=(released | set(current)) - {'S-001'}
-        additions=target-existing;removals=existing-target
+        additions=target-existing
+        # A connector without a released-node entry is not safely resettable:
+        # only reset IDs explicitly reported as released by the game.
+        removals=(released-{'S-001'})-target
         node_add+=len(additions);node_remove+=len(removals)
         for n in sorted(additions):
             changes.append(Change(cid,n,'Locked','Unlocked','No live board for character' if live is None else '',kind='release'))
