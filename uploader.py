@@ -157,7 +157,7 @@ class App:
         if change.issue:
             details+='\nBlocked: '+change.issue
         if self.snapshot is not None and self.compare_profile is not None and change.kind=='release':
-            _,_,local=checked_plan(self.compare_profile,self.snapshot,self.meta,self.region.get())
+            local,_,_=checked_plan(self.compare_profile,self.snapshot,self.meta,self.region.get())
             if any(row.character==cid and row.socket==nid and row.issue=='Unlock requires a connected neighboring node' for row in local):
                 details+='\nLocal grid hint: '+describe_path_gap(self.compare_profile,self.snapshot,self.meta,cid,nid)
         self.detail_text.set(details)
