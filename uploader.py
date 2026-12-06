@@ -5,7 +5,7 @@ import tkinter as tk
 from tkinter import ttk,filedialog,messagebox
 from board_import import load_profiles,plan,live_state,confirm_single,rpc_request,verify_change,RPC_METHODS
 from board_metadata import Metadata,COLORS
-from board_batch import apply_nodes,node_changes,reset_plan,reset_all_nodes
+from board_batch import apply_nodes,node_changes,reset_plan,reset_all_nodes,later_target_candidate,key
 from app_update import VERSION,check as check_app_update,install as install_app_update
 from board_checks import decode_balances,checked_plan,preflight,costs,level_for
 from board_paths import suggest_bridges,suggest_required_socket_unlocks,describe_path_gap,blocked_report
@@ -76,6 +76,16 @@ class App:
         self.auto_routes_button.pack(side='left',padx=5)
         ttk.Label(route_actions,text='Send full connected node lists; no isolated distant-node requests.',
                   wraplength=850).pack(side='left',padx=8)
+        experiment_actions=ttk.Frame(root,padding=(10,0));experiment_actions.pack(fill='x')
+        self.later_node_probe=tk.BooleanVar(value=False)
+        self.later_probe_button=ttk.Checkbutton(
+            experiment_actions,
+            text='Try distant-node auto-unlock once (experimental)',
+            variable=self.later_node_probe,command=self.change_later_node_probe)
+        self.later_probe_button.pack(side='left',padx=5)
+        ttk.Label(experiment_actions,
+                  text='One ReleaseNode test only; the game UI route may not work through RPC. May spend extra materials.',
+                  wraplength=780).pack(side='left',padx=8)
         self.update_button=ttk.Button(actions,text='Check for updates',command=self.check_updates);self.update_button.pack(side='right',padx=5)
         ttk.Label(actions,text='v'+VERSION).pack(side='right',padx=5)
         root.protocol('WM_DELETE_WINDOW',self.on_close)
@@ -217,7 +227,7 @@ class App:
         self.apply.configure(state='normal' if ok else 'disabled')
         all_ok=(not self.busy and self.validated is not None and (
             any(c.ready for c in node_changes(self.changes)) or
-            ((self.bridge_mode.get() or self.auto_routes.get())
+            ((self.bridge_mode.get() or self.auto_routes.get() or self.later_node_probe.get())
              and any(c.kind=='release' for c in node_changes(self.changes)))))
         self.apply_all.configure(state='normal' if all_ok else 'disabled')
         self.reset_all.configure(state='normal' if not self.busy and self.validated is not None and self.snapshot is not None else 'disabled')
@@ -226,6 +236,7 @@ class App:
         self.server_check_button.configure(state='disabled' if self.busy else 'normal')
         self.bridge_button.configure(state='disabled' if self.busy else 'normal')
         self.auto_routes_button.configure(state='disabled' if self.busy else 'normal')
+        self.later_probe_button.configure(state='disabled' if self.busy else 'normal')
         self.batch_combo.configure(state='disabled' if self.busy else 'readonly')
         self.copy_report_button.configure(state='normal' if self.snapshot is not None and self.compare_profile is not None and not self.busy else 'disabled')
     def copy_blocked_report(self):
@@ -241,6 +252,18 @@ class App:
         self.root.clipboard_clear();self.root.clipboard_append(report)
         self.note(f'Copied {len(lines)} blocked node details to clipboard.')
         messagebox.showinfo('Blocked node report',f'Copied {len(lines)} blocked nodes with member IDs, node IDs and possible missing paths.')
+    def change_later_node_probe(self):
+        if self.later_node_probe.get() and not messagebox.askyesno(
+            'Experimental later-node RPC',
+            'The game UI can buy a path to a distant node, but the ReleaseNode RPC '
+            'previously rejected Y-009 when S-004 was locked. Try ONE more distant '
+            'target for ONE missing connector branch?\n\n'
+            'The game might reject it again, or may buy extra path/connector '
+            'nodes and consume additional materials. Every new node will be '
+            'checked against the live board. No automatic retries.\n\n'
+            'The original JSON will not be modified.'):
+            self.later_node_probe.set(False)
+        self.buttons()
     def change_auto_route(self):
         if self.auto_routes.get():
             self.note('Route-batch mode: Apply All groups connected nodes in one ReleaseNode RPC; no unsupported endpoint-only requests.')
@@ -405,6 +428,7 @@ class App:
         server_check=self.server_check.get()
         batch_size=int(self.batch_size.get())
         auto_routes=self.auto_routes.get()
+        later_node_probe=self.later_node_probe.get()
         # Direct ReleaseNode for an empty S-004 returned INVALID_ARGUMENT.
         # Report mandatory sockets but never silently add them as write targets.
         profile,auto_sockets=suggest_required_socket_unlocks(original,snapshot,meta)
@@ -416,7 +440,10 @@ class App:
         # user enabled server validation for experimental single-node writes.
         approved=node_changes(checked_plan(profile,snapshot,meta,region,
                                         server_check=False)[0])
-        if not any(c.ready and c.kind=='release' for c in approved) and any(c.kind=='release' for c in approved):
+        remote_candidate=(later_target_candidate(
+            profile,snapshot,meta,region,{key(c) for c in approved})
+            if later_node_probe else None)
+        if not any(c.ready and c.kind=='release' for c in approved) and any(c.kind=='release' for c in approved) and not remote_candidate:
             issues,_=blocked_report(profile,snapshot,meta,approved)
             first=next((issue for issue in issues if 'connector socket ' in issue.lower()),'')
             messagebox.showwarning('Unlock path blocked',
@@ -474,7 +501,18 @@ class App:
                if auto_routes else
                (f'Apply All groups up to {batch_size} locally eligible nodes per ReleaseNode/ResetNode RPC, with safe connectivity ordering.\n'))
             +f'Resets still use up to {batch_size} nodes per ResetNode RPC.\n'
-            'The app stops on unexpected results, and never retries or rolls back an uncertain write.\n\nProceed?'):
+            + (f'\nEXPERIMENTAL ONE-TIME LATER-NODE TEST: '
+               f'{meta.name(remote_candidate[0].character)} '
+               f'({remote_candidate[0].character}) / {remote_candidate[0].socket} '
+               f'behind locked {remote_candidate[1]}. '
+               'Sends the later node alone once and checks whether the game also '
+               'unlocked the connector and its path. Previously Y-009 was rejected '
+               'with S-004 locked, so this may fail too. Extra nodes and resource '
+               'costs are not guaranteed or limited to the JSON. No automatic retry.\n'
+               if remote_candidate else
+               ('\nNo eligible missing-connector target found for the experimental test.\n'
+                if later_node_probe else ''))
+            +'The app stops on unexpected results, and never retries or rolls back an uncertain write.\n\nProceed?'):
             return
         self.validated=None;self.cancel_batch.clear();self.batch_running=True
         self.status.set('Rechecking account before connected route batches…' if auto_routes else
@@ -486,7 +524,8 @@ class App:
                     lambda done,total,b:self.q.put(('progress',
                         f'{done}/{total} verified — {b.kind} {meta.name(b.character)} batch of {len(b.nodes)}: '
                         +', '.join(b.nodes[:4])+(' …' if len(b.nodes)>4 else ''))),
-                    server_check=server_check,batch_size=batch_size,auto_routes=auto_routes)
+                    server_check=server_check,batch_size=batch_size,auto_routes=auto_routes,
+                    later_node_probe=later_node_probe)
                 if extra_count:
                     result.reason+=f' {extra_count} inferred bridge nodes were in this session plan only; update the original JSON before re-applying.'
                 if auto_socket_count and not result.uncertain:
