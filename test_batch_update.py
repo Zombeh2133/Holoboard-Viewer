@@ -73,7 +73,10 @@ class BatchTests(unittest.TestCase):
         self.assertTrue(next(c for c in checked_plan(p,d,m,'us',server_check=True)[0]
                              if c.socket=='S-002').ready)
         p['characters'][CID]['connectCards']={'S-002':B}
-        self.assertEqual(changes,plan(p,d)[0])
+        protected=plan(p,d)[0]
+        self.assertEqual({(c.socket,c.kind) for c in protected},
+                         {('B-002','release'),('B-003','release')})
+        self.assertFalse(any(c.kind=='connect' for c in protected))
 
     def test_insufficient_balance(self):
         m,p,d=self.setup_case()

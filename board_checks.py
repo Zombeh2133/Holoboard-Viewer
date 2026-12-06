@@ -82,7 +82,8 @@ def preflight(change,meta,data,region,*,server_check=False):
     elif change.kind not in ('release','reset'):
         issue='Only node unlock and reset operations are supported'
     else:
-        active=set(released)|{'S-001'}
+        # Equipped connectors also mark sockets as active for local path checks.
+        active=set(released)|set(cards)|{'S-001'}
         if not active <= set(pos):
             issue='Live board has unknown coordinates'
         elif change.kind=='reset':

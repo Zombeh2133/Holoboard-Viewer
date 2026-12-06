@@ -56,6 +56,24 @@ class Tests(unittest.TestCase):
         self.assertEqual(nodes['release'].socket,'G-002');self.assertEqual(nodes['reset'].socket,'G-001')
         self.assertTrue(all(c.ready for c in nodes.values()))
         self.assertEqual(confirm_single(p,d,'TEST',nodes['reset']),nodes['reset'])
+    def test_connector_map_unlocks_socket_node_but_never_places_card(self):
+        from board_import import desired_nodes,rpc_request
+        p,d=fixture()
+        p['characters'][CID]['connectCards']['S-002']=B
+        self.assertIn('S-002',desired_nodes(p['characters'][CID]))
+        self.assertNotIn('S-001',desired_nodes(p['characters'][CID]))
+        changes,a,r=plan(p,d)
+        self.assertEqual((a,r),(1,0))
+        self.assertEqual([(c.kind,c.socket) for c in changes],[('release','S-002')])
+        self.assertNotIn('connect', {c.kind for c in changes})
+        class Codec:
+            string_field=staticmethod(lambda number,value:(number,value))
+            message=staticmethod(lambda *parts:parts)
+        self.assertEqual(rpc_request(changes[0],Codec),
+                         ('rpc.api.SkillTree/ReleaseNode',((1,CID),(2,'S-002'))))
+        p['characters'][CID]['selectedNodeIds'].append('S-002')
+        self.assertEqual(plan(p,d)[0],changes)
+
     def test_occupied_socket_can_be_node_reset(self):
         p,d=fixture();board=d['userCharacterSkillTreeList'][0]
         board['releasedSkillTreeNodeGroupIds'].append('S-002')
