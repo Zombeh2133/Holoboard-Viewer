@@ -366,6 +366,78 @@ class MissingConnectorPathTests(unittest.TestCase):
         self.assertEqual(writes,[])
         self.assertIn('connector socket S-004',result.reason)
 
+    def test_automatic_missing_socket_without_equipped_card_uses_own_rpc(self):
+        from board_paths import suggest_required_socket_unlocks
+        from board_checks import checked_plan
+        m,p,d,luna=self.luna_case()
+        original=copy.deepcopy(p)
+        augmented,auto=suggest_required_socket_unlocks(p,d,m)
+        self.assertEqual(p,original)
+        self.assertEqual(auto,{luna:('S-004',)})
+        self.assertEqual(augmented['characters'][luna]['connectCards'],{})
+        self.assertIn('S-004',augmented['characters'][luna]['selectedNodeIds'])
+        self.assertNotIn('Y-010',augmented['characters'][luna]['selectedNodeIds'])
+
+        state=copy.deepcopy(d)
+        calls=[]
+        def modify(batch):
+            calls.append(batch)
+            board=state['userCharacterSkillTreeList'][0]
+            self.assertEqual(batch.kind,'release')
+            for node in batch.nodes:
+                board['releasedSkillTreeNodeGroupIds'].append(node)
+            self.assertEqual(board['connectedSkillTreeNodeGroupIds'],[])
+            self.assertEqual(board['connectedSkillTreeNodeCardIds'],[])
+
+        approved=checked_plan(augmented,d,m,'us')[0]
+        self.assertEqual({(c.socket,c.kind) for c in approved},
+                         {('S-004','release'),('Y-009','release')})
+        result=apply_nodes(augmented,d,m,'us','test',approved,
+                           lambda:copy.deepcopy(state),modify,
+                           batch_size=20,auto_routes=True)
+        self.assertFalse(result.uncertain,result.reason)
+        self.assertEqual(result.applied,2)
+        self.assertEqual(calls,[
+            NodeBatch(luna,'release',('S-004',)),
+            NodeBatch(luna,'release',('Y-009',))])
+        self.assertIn('S-004',state['userCharacterSkillTreeList'][0]['releasedSkillTreeNodeGroupIds'])
+
+    def test_automatic_socket_planner_skips_equipped_or_unlocked_socket(self):
+        from board_paths import suggest_required_socket_unlocks
+        m,p,d,luna=self.luna_case()
+        for mode in ('released','equipped'):
+            state=copy.deepcopy(d)
+            board=state['userCharacterSkillTreeList'][0]
+            if mode=='released':
+                board['releasedSkillTreeNodeGroupIds'].append('S-004')
+            else:
+                board['connectedSkillTreeNodeGroupIds'].append('S-004')
+                board['connectedSkillTreeNodeCardIds'].append('card-example')
+            augmented,auto=suggest_required_socket_unlocks(p,state,m)
+            self.assertEqual(auto,{})
+            self.assertEqual(augmented,p)
+
+    def test_socket_is_always_separate_even_with_normal_batches(self):
+        from board_paths import suggest_required_socket_unlocks
+        from board_checks import checked_plan
+        m,p,d,luna=self.luna_case()
+        augmented,auto=suggest_required_socket_unlocks(p,d,m)
+        state=copy.deepcopy(d)
+        writes=[]
+        def modify(batch):
+            writes.append(batch)
+            board=state['userCharacterSkillTreeList'][0]
+            for node in batch.nodes:
+                board['releasedSkillTreeNodeGroupIds'].append(node)
+        approved=checked_plan(augmented,d,m,'us')[0]
+        result=apply_nodes(augmented,d,m,'us','test',approved,
+                           lambda:copy.deepcopy(state),modify,
+                           batch_size=10,auto_routes=False)
+        self.assertFalse(result.uncertain,result.reason)
+        self.assertEqual(writes,[
+            NodeBatch(luna,'release',('S-004',)),
+            NodeBatch(luna,'release',('Y-009',))])
+
     def test_bridge_preview_includes_s004_and_unlocks_it_first(self):
         from board_paths import suggest_bridges
         from board_checks import checked_plan
