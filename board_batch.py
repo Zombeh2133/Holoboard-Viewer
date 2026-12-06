@@ -157,7 +157,10 @@ def reset_all_nodes(profile, snapshot, meta, region, uid, approved, read, modify
     reason='All approved node resets verified. Original preset comparison refreshed.'
     if blocked:
         reason+=' '+str(len(blocked))+' board(s) skipped due to metadata or region checks.'
-    remaining=sum(len(cards) for _,cards in live_state(data)[2].values())
+    remaining=[f'{cid}/{socket}' for cid,(_,cards) in live_state(data)[2].items()
+               for socket in sorted(cards) if socket!='S-001']
     if remaining:
-        reason+=f' {remaining} equipped connector(s) remain; manage these manually in game.'
+        preview=', '.join(remaining[:8])
+        if len(remaining)>8:preview+=f' (+{len(remaining)-8} more)'
+        reason+=f' {len(remaining)} equipped non-root connector(s) remain; remove manually in game: {preview}.'
     return BatchResult(data,applied,total,reason)

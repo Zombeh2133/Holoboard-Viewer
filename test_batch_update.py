@@ -73,7 +73,10 @@ class BatchTests(unittest.TestCase):
         self.assertTrue(next(c for c in checked_plan(p,d,m,'us',server_check=True)[0]
                              if c.socket=='S-002').ready)
         p['characters'][CID]['connectCards']={'S-002':B}
-        self.assertEqual(changes,plan(p,d)[0])
+        protected=plan(p,d)[0]
+        self.assertEqual({(c.socket,c.kind) for c in protected},
+                         {('B-002','release'),('B-003','release')})
+        self.assertFalse(any(c.kind=='connect' for c in protected))
 
     def test_insufficient_balance(self):
         m,p,d=self.setup_case()
@@ -176,6 +179,25 @@ class ResetAllTests(unittest.TestCase):
         self.assertEqual(len(calls),2)
         self.assertEqual(result.applied,7)
         self.assertEqual(state['userCharacterSkillTreeList'][0]['connectedSkillTreeNodeCardIds'],[A])
+        # The card was detached by the simulated game reset; only remaining
+        # non-root cards should be listed for manual removal.
+        self.assertNotIn('connector(s) remain',result.reason)
+
+    def test_reset_reports_nonroot_connectors_that_remain_equipped(self):
+        m,p,d=self.setup_case()
+        board=d['userCharacterSkillTreeList'][0]
+        board['connectedSkillTreeNodeGroupIds'].append('S-002')
+        board['connectedSkillTreeNodeCardIds'].append(B)
+        groups,_=reset_plan(p,d,m,'us')
+        state=copy.deepcopy(d)
+        def modify(group):
+            row=next(b for b in state['userCharacterSkillTreeList']
+                     if b['characterId']==group.character)
+            row['releasedSkillTreeNodeGroupIds']=[
+                n for n in row['releasedSkillTreeNodeGroupIds'] if n not in group.nodes]
+        result=reset_all_nodes(p,d,m,'us','test',groups,lambda:copy.deepcopy(state),modify)
+        self.assertFalse(result.uncertain,result.reason)
+        self.assertIn('S-002',result.reason)
         self.assertIn('manually',result.reason)
 
     def test_reset_unrelated_card_removal_is_uncertain(self):

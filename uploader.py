@@ -156,6 +156,8 @@ class App:
                 details+=f'\n{name}: need {needed} / own {owned if owned is not None else "Unknown"}'
         if change.issue:
             details+='\nBlocked: '+change.issue
+        if nid.startswith('S-') and nid!='S-001':
+            details+='\nConnector socket unlock/reset only. Card placement and removal remain manual in game.'
         if self.snapshot is not None and self.compare_profile is not None and change.kind=='release':
             local,_,_=checked_plan(self.compare_profile,self.snapshot,self.meta,self.region.get())
             if any(row.character==cid and row.socket==nid and row.issue=='Unlock requires a connected neighboring node' for row in local):
@@ -280,8 +282,9 @@ class App:
         if self.changes:self.table.selection_set('0');self.table.focus('0')
         self.render_preview()
         nodes=sum(c.ready for c in self.changes)
-        self.status.set(f"{data.get('userProfile',{}).get('name','')} · {uid} · {region.upper()} | {add} node additions and {remove} node removals ({nodes} eligible node operations)")
-        self.note('Compared live nodes. Connectors are ignored and must be managed manually in game.')
+        sockets=sum(c.ready and c.kind=='release' and c.socket.startswith('S-') for c in self.changes)
+        self.status.set(f"{data.get('userProfile',{}).get('name','')} · {uid} · {region.upper()} | {add} node additions (including {sockets} eligible connector sockets), {remove} node removals ({nodes} eligible node operations)")
+        self.note('Compared live nodes, including connector sockets required by JSON. Cards are never installed or removed.')
     def write(self):
         sel=self.table.selection()
         if not sel or not self.validated:return
@@ -290,6 +293,8 @@ class App:
         profile,region,uid=self.validated
         server_check=self.server_check.get()
         warning={'release':'Unlock this node. The server may consume materials and enforce prerequisites.', 'reset':'Reset this node regardless of occupied connectors. The game may also remove connectors or dependent nodes; refunds are not guaranteed. Connector setup is manual.'}[change.kind]
+        if change.kind=='release' and change.socket.startswith('S-'):
+            warning+=' This unlocks the connector socket node ONLY. No card is assigned.'
         if server_check and change.kind!='connect':
             warning+=' Unverified local paths will be checked by the game; dependent changes are possible.'
         if not messagebox.askyesno('Confirm live '+change.kind,f'Account {uid} ({region.upper()})\n{self.meta.name(change.character)} ({change.character}) / {change.socket}\n{change.before or "Empty"} → {change.after}\n\n{warning}\n\nSend exactly one experimental game RPC? Unofficial access may violate game rules. No automatic retry.'):return
@@ -327,6 +332,14 @@ class App:
         p,r,uid=self.validated
         snapshot=self.snapshot;meta=self.meta
         groups,blocked=reset_plan(p,snapshot,meta,r)
+        _,_,boards=live_state(snapshot)
+        occupied=[f'{meta.name(cid)}/{socket}' for cid,(_,cards) in sorted(boards.items())
+                  for socket in sorted(cards) if socket!='S-001']
+        occupied_note=''
+        if occupied:
+            preview=', '.join(occupied[:8])
+            if len(occupied)>8:preview+=f' (+{len(occupied)-8} more)'
+            occupied_note=f'\n{len(occupied)} non-root connector cards are equipped: {preview}\nThese may need manual removal if the game refuses a socket reset.\n'
         blockers='\n'.join(meta.name(cid)+': '+reason for cid,reason in blocked.items())
         if not groups:
             messagebox.showinfo('Reset all nodes',blockers or 'All live boards already have no non-root nodes to reset.')
@@ -337,7 +350,8 @@ class App:
         if len(blocked)>8:blockers='\n'.join(blockers.splitlines()[:8])+f'\n… and {len(blocked)-8} more; full details in the log'
         if not messagebox.askyesno('Confirm reset all nodes',
             f'Account {uid} ({r.upper()})\nReset ALL {total} unlocked non-root nodes on {len(groups)} boards across the ENTIRE ACCOUNT, including members outside the JSON and nodes you intend to unlock again?\n\n{scope}\n\n'
-            'Equipped connectors do NOT protect their nodes. ResetNode may detach connectors automatically; the tool never directly removes or installs a connector. Root S-001 cannot be node-reset. Manage remaining connectors manually in game.\n'
+            'Equipped connectors do NOT protect their nodes. ResetNode may detach cards automatically but may also refuse a socket reset. The tool has no verified connector-detach RPC. Root S-001 cannot be node-reset.\n'
+            + occupied_note
             + ('\nBoards blocked by metadata/region:\n'+blockers+'\n' if blockers else '')
             + '\nRefunds and reset behavior are not guaranteed. Each board is verified; the app stops on unexpected results. No automatic rollback or retry. This does not apply the JSON afterwards.\n\nProceed with the reset?'):
             return
