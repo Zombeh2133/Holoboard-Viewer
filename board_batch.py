@@ -294,12 +294,15 @@ def apply_nodes(profile, snapshot, meta, region, uid, approved, read, modify,
         if socket_ready:
             selected=[min(socket_ready,key=lambda c:(c.character,c.socket))]
         else:
-            route=_route_batch(profile,data,meta,region,pending,effective_batch_size) if auto_routes else None
+            # Avoid accidentally reincorporating a rejected single-node
+            # request into a later route/native batch.
+            eligible_pending=pending-set(rejected)
+            route=_route_batch(profile,data,meta,region,eligible_pending,effective_batch_size) if auto_routes else None
             if route:
                 selected=route
             else:
                 strict=[c for c in ready if preflight(c,meta,data,region).ready]
-                selected=_make_batch(profile,data,meta,region,pending,strict or ready,effective_batch_size)
+                selected=_make_batch(profile,data,meta,region,eligible_pending,strict or ready,effective_batch_size)
         batch=NodeBatch(selected[0].character,selected[0].kind,
                         tuple(c.socket for c in selected))
         if cancelled():
