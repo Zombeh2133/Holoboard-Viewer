@@ -7,7 +7,7 @@ from pathlib import Path
 from unittest.mock import patch
 from board_import import Change, NodeBatch, verify_batch, plan, ResetGroup, rpc_request
 from board_checks import checked_plan
-from board_batch import apply_nodes, reset_plan, reset_all_nodes
+from board_batch import apply_nodes, reset_plan, reset_all_nodes, manual_actions, ManualNode
 from app_update import parse_manifest,download
 from test_board_compare import fixture,CID,A,B
 
@@ -444,7 +444,7 @@ class MissingConnectorPathTests(unittest.TestCase):
         self.assertEqual(result.applied,1)
         self.assertEqual(sent,[NodeBatch(luna,'release',('Y-009',))])
 
-    def test_blocked_luna_prevents_other_member_resets(self):
+    def test_blocked_luna_allows_unrelated_member_resets(self):
         from board_checks import checked_plan
         m,p,d,luna=self.luna_case()
         other='chr-00001'
@@ -456,12 +456,141 @@ class MissingConnectorPathTests(unittest.TestCase):
             'connectedSkillTreeNodeCardIds':[]})
         approved=checked_plan(p,d,m,'us',server_check=True)[0]
         self.assertTrue(any(x.kind=='reset' for x in approved))
+        state=copy.deepcopy(d)
         writes=[]
-        result=apply_nodes(p,d,m,'us','test',approved,lambda:copy.deepcopy(d),
-                           lambda batch:writes.append(batch),server_check=True)
+        def modify(batch):
+            writes.append(batch)
+            board=next(b for b in state['userCharacterSkillTreeList']
+                       if b['characterId']==batch.character)
+            board['releasedSkillTreeNodeGroupIds']=[
+                n for n in board['releasedSkillTreeNodeGroupIds']
+                if n not in batch.nodes
+            ]
+        result=apply_nodes(p,d,m,'us','test',approved,
+                           lambda:copy.deepcopy(state),modify,server_check=True)
         self.assertFalse(result.uncertain,result.reason)
-        self.assertEqual(writes,[])
-        self.assertIn('did not send disconnected unlocks',result.reason)
+        self.assertEqual(writes,[NodeBatch(other,'reset',('B-001',))])
+        self.assertEqual(result.applied,1)
+        self.assertTrue(any(row.node=='Y-009' for row in result.manual_nodes))
+        self.assertTrue(any(row.node=='S-004' for row in result.manual_nodes))
+
+
+class SkipUnsupportedBatchTests(unittest.TestCase):
+    def test_manual_action_report_includes_every_node_without_page_limit(self):
+        m,p,d=fixture()
+        changes=[
+            Change(CID,f'Y-{i:03d}','Locked','Unlocked',
+                   issue='Unsupported node requirement',kind='release')
+            for i in range(1,152)
+        ]
+        rows=manual_actions(p,d,m,changes)
+        self.assertEqual(len(rows),151)
+        self.assertEqual({row.node for row in rows},
+                         {f'Y-{i:03d}' for i in range(1,152)})
+        self.assertTrue(all('Unsupported' in row.reason for row in rows))
+
+    def test_blocked_branch_skips_but_valid_other_member_unlocks(self):
+        m,p,d,luna=MissingConnectorPathTests().luna_case()
+        other='chr-00001'
+        p['characters'][other]={'selectedNodeIds':['B-001','B-002'],
+                                'connectCards':{}}
+        d['boardPoints'][m.data['pointIds'][other]]=1000
+        d['userCharacterSkillTreeList'].append({
+            'characterId':other,
+            'releasedSkillTreeNodeGroupIds':['S-001','B-001'],
+            'connectedSkillTreeNodeGroupIds':[],
+            'connectedSkillTreeNodeCardIds':[],
+        })
+        state=copy.deepcopy(d)
+        sent=[]
+        def modify(batch):
+            sent.append(batch)
+            board=next(b for b in state['userCharacterSkillTreeList']
+                       if b['characterId']==batch.character)
+            board['releasedSkillTreeNodeGroupIds'].extend(batch.nodes)
+        approved=checked_plan(p,d,m,'us')[0]
+        result=apply_nodes(p,d,m,'us','test',approved,
+                           lambda:copy.deepcopy(state),modify)
+        self.assertFalse(result.uncertain,result.reason)
+        self.assertEqual(sent,[NodeBatch(other,'release',('B-002',))])
+        self.assertEqual(result.applied,1)
+        self.assertEqual(result.total,2)
+        by_node={(row.character,row.node):row for row in result.manual_nodes}
+        self.assertIn((luna,'Y-009'),by_node)
+        self.assertIn((luna,'S-004'),by_node)
+        self.assertIn('connector socket S-004',by_node[(luna,'Y-009')].reason)
+
+    def test_rejected_group_is_split_and_only_bad_single_is_skipped(self):
+        m,p,d=NativeBatchTests().setup_case()
+        state=copy.deepcopy(d)
+        calls=[]
+        notices=[]
+        def modify(batch):
+            calls.append(batch)
+            if len(batch.nodes)>1 or batch.nodes==('B-003',):
+                raise RuntimeError('GameError (HTTP 200, gRPC 3), secret payload')
+            board=state['userCharacterSkillTreeList'][0]
+            board['releasedSkillTreeNodeGroupIds'].extend(batch.nodes)
+        approved=checked_plan(p,d,m,'us')[0]
+        result=apply_nodes(p,d,m,'us','test',approved,
+                           lambda:copy.deepcopy(state),modify,
+                           batch_size=10,manual_progress=notices.append)
+        self.assertFalse(result.uncertain,result.reason)
+        self.assertEqual(calls,[
+            NodeBatch(CID,'release',('B-002','B-003')),
+            NodeBatch(CID,'release',('B-002',)),
+            NodeBatch(CID,'release',('B-003',)),
+        ])
+        self.assertEqual(result.applied,1)
+        self.assertEqual(result.total,2)
+        self.assertEqual([(row.node,row.operation) for row in result.manual_nodes],
+                         [('B-003','Unlock')])
+        self.assertIn('gRPC 3',result.manual_nodes[0].reason)
+        self.assertEqual(len(notices),2)
+        self.assertNotIn('secret payload',result.reason)
+
+    def test_rejected_write_with_changed_state_must_stop(self):
+        m,p,d=NativeBatchTests().setup_case()
+        state=copy.deepcopy(d)
+        calls=[]
+        def modify(batch):
+            calls.append(batch)
+            state['userCharacterSkillTreeList'][0][
+                'releasedSkillTreeNodeGroupIds'].append('R-001')
+            raise RuntimeError('GameError (HTTP 200, gRPC 3)')
+        approved=checked_plan(p,d,m,'us')[0]
+        result=apply_nodes(p,d,m,'us','test',approved,
+                           lambda:copy.deepcopy(state),modify)
+        self.assertTrue(result.uncertain)
+        self.assertEqual(len(calls),1)
+        self.assertIn('could not be confirmed unchanged',result.reason)
+
+    def test_rejected_write_that_spends_materials_must_stop(self):
+        m,p,d=NativeBatchTests().setup_case()
+        state=copy.deepcopy(d)
+        def modify(batch):
+            state['materials']['item-skill_tree_card-1']-=1
+            raise RuntimeError('GameError (HTTP 200, gRPC 3)')
+        approved=checked_plan(p,d,m,'us')[0]
+        result=apply_nodes(p,d,m,'us','test',approved,
+                           lambda:copy.deepcopy(state),modify)
+        self.assertTrue(result.uncertain)
+        self.assertEqual(result.applied,0)
+
+    def test_same_member_reset_deferred_when_unlock_is_blocked(self):
+        m,p,d,luna=MissingConnectorPathTests().luna_case()
+        d['userCharacterSkillTreeList'][0][
+            'releasedSkillTreeNodeGroupIds'].append('B-001')
+        approved=checked_plan(p,d,m,'us')[0]
+        sent=[]
+        result=apply_nodes(p,d,m,'us','test',approved,
+                           lambda:copy.deepcopy(d),lambda batch:sent.append(batch))
+        self.assertFalse(result.uncertain,result.reason)
+        self.assertEqual(sent,[])
+        self.assertTrue(any(
+            row.node=='B-001' and 'Reset deferred' in row.reason
+            for row in result.manual_nodes
+        ))
 
 
 class ManualConnectorNoticeTests(unittest.TestCase):

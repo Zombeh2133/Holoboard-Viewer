@@ -4,7 +4,7 @@ import re
 from copy import deepcopy
 from board_import import live_state, desired_nodes, NodeBatch, MAX_NODE_BATCH, verify_batch, plan
 from board_checks import checked_plan, preflight
-from board_paths import blocked_report, _graph, _route
+from board_paths import blocked_report, suggest_required_socket_unlocks, _graph, _route
 
 def key(c):
     return (c.kind,c.character,c.socket,c.before,c.after)
@@ -20,6 +20,70 @@ class BatchResult:
     reason: str
     uncertain: bool=False
     profile: dict|None=None
+    manual_nodes: tuple=()
+
+@dataclass(frozen=True)
+class ManualNode:
+    character: str
+    node: str
+    operation: str
+    reason: str
+
+
+def manual_actions(profile, data, meta, changes, rejected=None, deferred=None):
+    """Full actionable inventory of blocked requests and missing connector nodes.
+
+    No truncation or hidden page limit. Entries are sorted and deduplicated;
+    an unlisted but necessary connector gets its own explicit manual row.
+    """
+    rejected = rejected or {}
+    deferred = deferred or {}
+    changes = list(changes)
+    not_ready = [change for change in changes if not change.ready]
+    lines, _counts = blocked_report(profile, data, meta, not_ready)
+    issues = {
+        key(change): line.split(': ', 1)[-1]
+        for change, line in zip(not_ready, lines)
+    }
+    actions = []
+    for change in changes:
+        identity = key(change)
+        reason = (rejected.get(identity)
+                  or issues.get(identity)
+                  or deferred.get(identity))
+        if reason:
+            actions.append(ManualNode(
+                change.character, change.socket,
+                'Unlock' if change.kind == 'release' else 'Reset',
+                reason,
+            ))
+
+    _augmented, required = suggest_required_socket_unlocks(profile, data, meta)
+    represented = {(action.character, action.node) for action in actions}
+    for cid, nodes in required.items():
+        for socket in nodes:
+            if (cid, socket) not in represented:
+                actions.append(ManualNode(
+                    cid, socket, 'Unlock connector',
+                    'Required connector socket is locked and not in the preset. '
+                    'Buy it manually in game, then Compare with game.',
+                ))
+    return tuple(sorted(
+        actions,
+        key=lambda a: (meta.name(a.character).casefold(),
+                       a.character, a.operation, a.node),
+    ))
+
+
+def _unchanged_after_rejection(before, after):
+    """Reject only safely skipped when all affected stable state is identical."""
+    return (
+        live_state(before) == live_state(after)
+        and before.get('materials') == after.get('materials')
+        and before.get('boardPoints') == after.get('boardPoints')
+        and before.get('masterVersion') == after.get('masterVersion')
+    )
+
 
 def _apply_order(change,meta):
     """Stable root-out unlock and leaf-in reset preference."""
@@ -155,7 +219,8 @@ def _safe_rpc_error(exc):
 
 def apply_nodes(profile, snapshot, meta, region, uid, approved, read, modify,
                 cancelled=lambda:False, progress=lambda *_:None, *,
-                server_check=False, batch_size=10, auto_routes=False):
+                server_check=False, batch_size=10, auto_routes=False,
+                manual_progress=lambda *_:None):
     """Use native multi-node RPC batches; optional route-first ordering.
 
     Importantly, the in-game GUI's automatic routing does not prove that the
@@ -171,6 +236,8 @@ def apply_nodes(profile, snapshot, meta, region, uid, approved, read, modify,
     if data.get('masterVersion')!=snapshot.get('masterVersion'):
         return BatchResult(data,0,total,'Master version changed; compare again.',True)
     applied=0
+    rejected={}
+    effective_batch_size=batch_size
     while pending:
         if cancelled():
             return BatchResult(data,applied,total,'Cancelled between verified batches.')
@@ -184,33 +251,40 @@ def apply_nodes(profile, snapshot, meta, region, uid, approved, read, modify,
         if set(actual)!=pending:
             return BatchResult(data,applied,total,
                 'Node differences changed unexpectedly; compare again.',True)
-        ready=[c for c in actual.values() if c.ready]
-        outstanding_unlocks=any(c.kind=='release' for c in actual.values())
-        if outstanding_unlocks:
-            # Do not reset unrelated connectors while still trying to
-            # establish a path needed by unfinished node unlocks.
-            ready=[c for c in ready if c.kind=='release']
+        # Skip known unsupported nodes, but continue every other eligible
+        # unlock. Once no unlock remains eligible, handle independent resets.
+        ready=[c for c in actual.values() if c.ready and key(c) not in rejected]
+        ready_releases=[c for c in ready if c.kind=='release']
+        outstanding_unlock_chars={
+            c.character for c in actual.values() if c.kind=='release'
+        }
+        deferred={
+            key(c): ('Reset deferred because this Holomem still has requested '
+                     'unlocks that cannot safely complete. Finish those '
+                     'nodes manually, then Compare with game.')
+            for c in ready if c.kind=='reset'
+            and c.character in outstanding_unlock_chars
+        }
+        ready=(
+            ready_releases if ready_releases
+            else [c for c in ready if c.kind=='reset'
+                  and key(c) not in deferred]
+        )
         if not ready:
-            lines,counts=blocked_report(profile,data,meta,actual.values())
-            summary=[]
-            if counts['missing_path']:
-                summary.append(f"{counts['missing_path']} have possible missing path nodes in JSON")
-            if counts['waiting_or_uncertain']:
-                summary.append(f"{counts['waiting_or_uncertain']} have uncertain local paths")
-            if counts['other']:
-                summary.append(f"{counts['other']} have level, resource or other blockers")
-            reason=f"Finished eligible changes. {len(pending)} node(s) remaining."
-            if outstanding_unlocks:
-                reason+=' Apply All did not send disconnected unlocks or unrelated resets.'
-            if summary:
-                reason+=' '+('; '.join(summary))+'.'
-            if counts['missing_path']:
-                reason+=' Enable Add missing path nodes for an explicitly confirmed bridge plan.'
-            elif counts['waiting_or_uncertain'] and not server_check:
-                reason+=' Optional game path validation may help.'
-            if lines:
-                reason+=' Example: '+lines[0]
-            return BatchResult(data,applied,total,reason)
+            actions=manual_actions(
+                profile,data,meta,actual.values(),rejected,deferred
+            )
+            reason=(
+                f'Finished eligible changes: {applied}/{total} verified; '
+                f'{len(pending)} requested node(s) remaining, skipped or deferred. '
+                f'{len(actions)} manual action(s) listed in Manual actions tab. '
+            )
+            if outstanding_unlock_chars:
+                reason+='Skipped disconnected unlocks and deferred potentially unsafe resets. '
+            if actions:
+                reason+='Example: '+actions[0].reason+' '
+            reason+='Complete those in game, then Compare with game and Apply All again.'
+            return BatchResult(data,applied,total,reason,manual_nodes=actions)
 
         # First resolve any currently eligible connector socket purchases.
         # This is a separate ReleaseNode with exactly one S-002/3/4 ID;
@@ -220,12 +294,15 @@ def apply_nodes(profile, snapshot, meta, region, uid, approved, read, modify,
         if socket_ready:
             selected=[min(socket_ready,key=lambda c:(c.character,c.socket))]
         else:
-            route=_route_batch(profile,data,meta,region,pending,batch_size) if auto_routes else None
+            # Avoid accidentally reincorporating a rejected single-node
+            # request into a later route/native batch.
+            eligible_pending=pending-set(rejected)
+            route=_route_batch(profile,data,meta,region,eligible_pending,effective_batch_size) if auto_routes else None
             if route:
                 selected=route
             else:
                 strict=[c for c in ready if preflight(c,meta,data,region).ready]
-                selected=_make_batch(profile,data,meta,region,pending,strict or ready,batch_size)
+                selected=_make_batch(profile,data,meta,region,eligible_pending,strict or ready,effective_batch_size)
         batch=NodeBatch(selected[0].character,selected[0].kind,
                         tuple(c.socket for c in selected))
         if cancelled():
@@ -237,12 +314,48 @@ def apply_nodes(profile, snapshot, meta, region, uid, approved, read, modify,
             modify(batch)
         except Exception as exc:
             details=_safe_rpc_error(exc)
-            note=(' INVALID_ARGUMENT: the node list or a prerequisite may be invalid.'
-                  if 'gRPC 3' in details else '')
+            if 'gRPC 3' in details:
+                # Explicit INVALID_ARGUMENT is sometimes a known unsupported
+                # node. Verify the live board AND balances remained unchanged
+                # before skipping anything. Never retry an uncertain write.
+                try:
+                    updated=read()
+                    unchanged=_unchanged_after_rejection(data,updated)
+                except Exception:
+                    unchanged=False
+                if not unchanged:
+                    return BatchResult(data,applied,total,
+                        f'RPC rejected for {target} ({details}), but the live '
+                        'state could not be confirmed unchanged. Stop and '
+                        'Compare with game; no automatic retry.',True)
+                data=updated
+                if len(batch.nodes)>1:
+                    # A rejected multi-node request does not identify which
+                    # node was unsupported. Switch to singles rather than
+                    # incorrectly sending good nodes to the manual list.
+                    effective_batch_size=1
+                    manual_progress(
+                        f'Rejected batch for {target} ({details}) with no '
+                        'observed account changes. Checking remaining '
+                        'requests individually; no batch retry.'
+                    )
+                    continue
+                for change in selected:
+                    rejected[key(change)]=(
+                        f'Server rejected {change.kind} with {details}; '
+                        'live board and balances were confirmed unchanged. '
+                        'Complete manually in game, then Compare with game.'
+                    )
+                    manual_progress(
+                        f'Skipped unsupported {change.kind}: '
+                        f'{meta.name(change.character)} ({change.character}) / '
+                        f'{change.socket}. {details}; verified no change.'
+                    )
+                continue
             return BatchResult(data,applied,total,
-                f'RPC write failed for {target}. {details}.{note} '
-                'No result was verified. The server might have applied changes; '
-                'Compare with game before trying again. No automatic retry.',True)
+                f'RPC write failed for {target}. {details}. '
+                'Outcome uncertain. Compare with game before trying again. '
+                'No automatic retry.',True)
         try:
             updated=read()
         except Exception as exc:
