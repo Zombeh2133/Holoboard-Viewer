@@ -5,7 +5,7 @@ import tkinter as tk
 from tkinter import ttk,filedialog,messagebox
 from board_import import load_profiles,plan,live_state,confirm_single,rpc_request,verify_change,RPC_METHODS
 from board_metadata import Metadata,COLORS
-from board_batch import apply_nodes,node_changes,reset_plan,reset_all_nodes
+from board_batch import apply_nodes,node_changes,reset_plan,reset_all_nodes,manual_actions
 from app_update import VERSION,check as check_app_update,install as install_app_update
 from board_checks import decode_balances,checked_plan,preflight,costs,level_for
 from board_paths import suggest_bridges,suggest_required_socket_unlocks,describe_path_gap,blocked_report
@@ -83,6 +83,7 @@ class App:
         ttk.Label(root,textvariable=self.status,wraplength=1050,padding=10).pack(fill='x')
         self.tabs=ttk.Notebook(root);self.tabs.pack(fill='both',expand=True,padx=8,pady=4)
         changes_tab=ttk.Frame(self.tabs);self.tabs.add(changes_tab,text='Proposed changes')
+        self.manual_tab=ttk.Frame(self.tabs);self.tabs.add(self.manual_tab,text='Manual actions')
         materials_tab=ttk.Frame(self.tabs);self.tabs.add(materials_tab,text='Materials')
         self.log_tab=ttk.Frame(self.tabs);self.tabs.add(self.log_tab,text='Activity log')
         columns=('character','node','effect','operation','before','after','status')
@@ -107,12 +108,99 @@ class App:
         self.focus=tk.BooleanVar(value=False)
         ttk.Checkbutton(detail,text='Zoom into selected node',variable=self.focus,command=self.render_preview).pack(anchor='w',pady=5)
         ttk.Label(detail,text='Filled = unlocked now | hollow = locked | gold ring = selected\nSquare = connector socket; diagram uses actual grid coordinates, not game artwork.',wraplength=650).pack(anchor='w',pady=5)
+        self.manual_rows=()
+        self.build_manual_tab(self.manual_tab)
         self.build_materials(materials_tab)
         self.build_log(self.log_tab)
         ttk.Label(root,text='Only nodes are changed. Connector sockets must be activated manually in game. Every RPC batch is verified.',padding=8).pack(fill='x')
         root.after(100,self.poll)
         root.after(250,self.refresh_metadata)
         if getattr(sys,'frozen',False):root.after(700,self.startup_update_check)
+    def build_manual_tab(self,parent):
+        controls=ttk.Frame(parent,padding=(12,8));controls.pack(fill='x')
+        self.manual_title=tk.StringVar(
+            value='No manual actions. Compare with game to analyze your preset.')
+        ttk.Label(controls,textvariable=self.manual_title).pack(side='left')
+        self.save_manual_button=ttk.Button(
+            controls,text='Save manual list...',command=self.save_manual_list,
+            state='disabled')
+        self.save_manual_button.pack(side='right',padx=4)
+        self.copy_manual_button=ttk.Button(
+            controls,text='Copy full manual list',command=self.copy_manual_list,
+            state='disabled')
+        self.copy_manual_button.pack(side='right',padx=4)
+        frame=ttk.Frame(parent,padding=(10,0,10,10))
+        frame.pack(fill='both',expand=True)
+        frame.columnconfigure(0,weight=1);frame.rowconfigure(0,weight=1)
+        cols=('character','node','operation','reason')
+        self.manual_table=ttk.Treeview(
+            frame,columns=cols,show='headings',height=17)
+        for k,width in zip(cols,(240,90,115,750)):
+            self.manual_table.heading(k,text=k.title())
+            self.manual_table.column(k,width=width,anchor='w',minwidth=65)
+        self.manual_table.grid(row=0,column=0,sticky='nsew')
+        sy=ttk.Scrollbar(frame,orient='vertical',command=self.manual_table.yview)
+        sx=ttk.Scrollbar(frame,orient='horizontal',command=self.manual_table.xview)
+        sy.grid(row=0,column=1,sticky='ns')
+        sx.grid(row=1,column=0,sticky='ew')
+        self.manual_table.configure(yscrollcommand=sy.set,xscrollcommand=sx.set)
+        ttk.Label(
+            parent,
+            text='All blocked, unsupported, deferred and missing prerequisite '
+                 'nodes appear here. No node is omitted from the full list. '
+                 'After manual changes, use Compare with game.',
+            padding=(12,0,12,8),wraplength=1050
+        ).pack(anchor='w')
+    def manual_list_text(self):
+        if not self.manual_rows:
+            return 'No manual nodes or missing connector prerequisites.\n'
+        lines=[
+            f'Holoboard Viewer v{VERSION} — {len(self.manual_rows)} manual actions',
+            'Buy/unlock or reset the listed nodes in game as appropriate, '
+            'then Compare with game before applying the remaining preset.',
+            '',
+        ]
+        lines.extend(
+            f'{self.meta.name(row.character)} ({row.character}) / '
+            f'{row.node} — {row.operation}: {row.reason}'
+            for row in self.manual_rows
+        )
+        return '\n'.join(lines)+'\n'
+    def set_manual_actions(self,rows):
+        self.manual_rows=tuple(rows)
+        self.manual_table.delete(*self.manual_table.get_children())
+        for i,row in enumerate(self.manual_rows):
+            self.manual_table.insert('', 'end',iid=str(i),values=(
+                f'{self.meta.name(row.character)} ({row.character})',
+                row.node,row.operation,row.reason,
+            ))
+        self.manual_title.set(
+            f'{len(self.manual_rows)} node(s) / prerequisite(s) need manual '
+            'attention' if self.manual_rows else
+            'No blocked nodes or missing connector prerequisites.')
+        state='normal' if self.manual_rows else 'disabled'
+        self.copy_manual_button.configure(state=state)
+        self.save_manual_button.configure(state=state)
+    def copy_manual_list(self):
+        if not self.manual_rows:return
+        self.root.clipboard_clear()
+        self.root.clipboard_append(self.manual_list_text())
+        self.note(f'Copied all {len(self.manual_rows)} manual actions.')
+    def save_manual_list(self):
+        if not self.manual_rows:return
+        dest=filedialog.asksaveasfilename(
+            title='Save complete manual node list',
+            defaultextension='.txt',
+            initialfile='Holoboard-Manual-Actions.txt',
+            filetypes=[('Text files','*.txt'),('All files','*.*')],
+        )
+        if not dest:return
+        try:
+            Path(dest).write_text(self.manual_list_text(),encoding='utf-8')
+        except OSError as exc:
+            messagebox.showerror('Save manual list',str(exc))
+            return
+        self.note(f'Saved {len(self.manual_rows)} manual actions.')
     def build_log(self,parent):
         toolbar=ttk.Frame(parent,padding=(12,8));toolbar.pack(fill='x')
         ttk.Label(toolbar,text='Activity log — imports, progress, skipped nodes and errors').pack(side='left')
@@ -301,6 +389,7 @@ class App:
         self.buttons()
     def invalidate(self):
         self.validated=None;self.changes=[];self.snapshot=None;self.compare_profile=None
+        self.set_manual_actions(())
         self.render_materials()
         self.table.delete(*self.table.get_children());self.boards={};self.buttons();self.render_preview()
         if self.profiles:
@@ -322,6 +411,7 @@ class App:
         if not messagebox.askokcancel('Read account','Close the game first. Use the latest local Steam login in the selected region? Authentication may affect an existing session.'):return
         profile=self.profiles[self.selection.current()];region=self.region.get()
         self.validated=None;self.snapshot=None;self.compare_profile=None;self.changes=[];self.boards={}
+        self.set_manual_actions(())
         self.table.delete(*self.table.get_children());self.render_materials();self.render_preview()
         self.status.set('Reading live board state…')
         def job():
@@ -362,6 +452,9 @@ class App:
         else:
             self.note('Compared live nodes. No missing mandatory connector socket detected.')
         strict_rows=checked_plan(display_profile,data,self.meta,region)[0]
+        self.set_manual_actions(manual_actions(
+            display_profile,data,self.meta,strict_rows
+        ))
         blockers,totals=blocked_report(display_profile,data,self.meta,strict_rows)
         if totals['missing_path']:
             examples=[line for line in blockers if 'Missing required connector socket' in line]
