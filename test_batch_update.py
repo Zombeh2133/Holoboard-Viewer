@@ -214,6 +214,131 @@ class NativeBatchTests(unittest.TestCase):
         after['userCharacterSkillTreeList'][0]['connectedSkillTreeNodeCardIds'][0]='card-evil'
         self.assertFalse(verify_batch(batch,d,after)[0])
 
+class GreenCubeResetFirstTests(unittest.TestCase):
+    """Only preset-approved green resets may replenish the shared Green Cubes."""
+
+    def setup_case(self,*,cubes=0,two_targets=False):
+        from board_batch import GREEN_CUBE_ID
+        m,p,d=fixture()
+        cid='chr-00031'
+        chain=['G-001','G-002','G-005','G-006','G-007','G-008']
+        wanted=['G-009','G-010'] if two_targets else ['G-009']
+        unwanted='G-011' if two_targets else 'G-010'
+        p={'name':'green-budget','characters':{
+            cid:{'selectedNodeIds':chain+wanted,'connectCards':{}}}}
+        d['userProfile']['exp']=next(exp for level,exp in m.data['levels']
+                                    if level==30)
+        d['userCharacterSkillTreeList'][0]['characterId']=cid
+        d['userCharacterSkillTreeList'][0]['releasedSkillTreeNodeGroupIds']=[
+            'S-001',*chain,unwanted]
+        d['userCharacterSkillTreeList'][0]['connectedSkillTreeNodeGroupIds']=[]
+        d['userCharacterSkillTreeList'][0]['connectedSkillTreeNodeCardIds']=[]
+        d['materials']={GREEN_CUBE_ID:cubes,
+                        'item-skill_tree_allmember-2':1000}
+        d['boardPoints']={m.data['pointIds'][cid]:1000}
+        return m,p,d,cid,unwanted
+
+    def execute(self,m,p,d,*,refund=None,batch_size=10):
+        from board_batch import GREEN_CUBE_ID
+        state=copy.deepcopy(d)
+        sent=[]
+        reports=[]
+        def modify(batch):
+            sent.append(batch)
+            board=state['userCharacterSkillTreeList'][0]
+            for node in batch.nodes:
+                master=m.node(batch.character,node)
+                if batch.kind=='reset':
+                    board['releasedSkillTreeNodeGroupIds'].remove(node)
+                    if refund is not None:
+                        state['materials'][GREEN_CUBE_ID]+=refund
+                else:
+                    board['releasedSkillTreeNodeGroupIds'].append(node)
+                    for rid,qty in master[4]:
+                        state['materials'][rid]-=int(qty)
+                    state['boardPoints'][m.data['pointIds'][batch.character]]-=master[3]
+        approved=checked_plan(p,d,m,'us')[0]
+        result=apply_nodes(
+            p,d,m,'us','test',approved,
+            lambda:copy.deepcopy(state),modify,batch_size=batch_size,
+            manual_progress=reports.append)
+        return result,sent,state,reports
+
+    def test_reset_first_and_confirm_live_refund_before_green_unlock(self):
+        from board_batch import GREEN_CUBE_ID,green_cube_budget
+        m,p,d,cid,unwanted=self.setup_case()
+        self.assertEqual(green_cube_budget(
+            m,d,checked_plan(p,d,m,'us')[0]),(0,80))
+        result,sent,state,reports=self.execute(m,p,d,refund=80)
+        self.assertFalse(result.uncertain,result.reason)
+        self.assertEqual(sent,[
+            NodeBatch(cid,'reset',(unwanted,)),
+            NodeBatch(cid,'release',('G-009',))])
+        self.assertEqual(result.applied,2)
+        self.assertEqual(result.total,2)
+        self.assertEqual(state['materials'][GREEN_CUBE_ID],0)
+        self.assertIn('Green Cube shortage',reports[0])
+        self.assertIn('80 (was 0)',reports[1])
+
+    def test_partial_refund_still_blocks_green_unlock(self):
+        from board_batch import GREEN_CUBE_ID
+        m,p,d,cid,unwanted=self.setup_case()
+        result,sent,state,reports=self.execute(m,p,d,refund=40)
+        self.assertFalse(result.uncertain,result.reason)
+        self.assertEqual(sent,[NodeBatch(cid,'reset',(unwanted,))])
+        self.assertEqual(result.applied,1)
+        self.assertEqual(state['materials'][GREEN_CUBE_ID],40)
+        self.assertTrue(any(row.node=='G-009' and
+                            'Insufficient Green Cube' in row.reason
+                            for row in result.manual_nodes))
+
+    def test_no_refund_is_never_assumed(self):
+        from board_batch import GREEN_CUBE_ID
+        m,p,d,cid,unwanted=self.setup_case()
+        result,sent,state,reports=self.execute(m,p,d,refund=None)
+        self.assertFalse(result.uncertain,result.reason)
+        self.assertEqual(sent,[NodeBatch(cid,'reset',(unwanted,))])
+        self.assertEqual(state['materials'][GREEN_CUBE_ID],0)
+        self.assertTrue(any(row.node=='G-009' for row in result.manual_nodes))
+        self.assertIn('0 (was 0)',reports[1])
+
+    def test_when_green_cubes_already_sufficient_unlock_before_reset(self):
+        m,p,d,cid,unwanted=self.setup_case(cubes=80)
+        result,sent,_,reports=self.execute(m,p,d,refund=80)
+        self.assertFalse(result.uncertain,result.reason)
+        self.assertEqual(sent,[
+            NodeBatch(cid,'release',('G-009',)),
+            NodeBatch(cid,'reset',(unwanted,))])
+        self.assertEqual(result.applied,2)
+        self.assertFalse(any('Green Cube shortage' in msg for msg in reports))
+
+    def test_total_cost_shortfall_resets_before_individually_affordable_nodes(self):
+        from board_batch import green_cube_budget
+        m,p,d,cid,unwanted=self.setup_case(cubes=100,two_targets=True)
+        self.assertEqual(green_cube_budget(
+            m,d,checked_plan(p,d,m,'us')[0]),(100,160))
+        result,sent,_,reports=self.execute(m,p,d,refund=200)
+        self.assertFalse(result.uncertain,result.reason)
+        self.assertEqual(sent[0],NodeBatch(cid,'reset',(unwanted,)))
+        self.assertEqual(
+            {node for batch in sent[1:] for node in batch.nodes},
+            {'G-009','G-010'})
+        self.assertEqual(result.applied,3)
+        self.assertEqual(result.total,3)
+
+    def test_never_resets_nodes_unless_json_requests_removal(self):
+        from board_batch import GREEN_CUBE_ID
+        m,p,d,cid,unwanted=self.setup_case()
+        # Include the already-owned G-010 in the desired preset.
+        p['characters'][cid]['selectedNodeIds'].append(unwanted)
+        result,sent,state,_=self.execute(m,p,d,refund=80)
+        self.assertFalse(result.uncertain,result.reason)
+        self.assertEqual(sent,[])
+        self.assertEqual(result.applied,0)
+        self.assertEqual(state['materials'][GREEN_CUBE_ID],0)
+        self.assertTrue(any(row.node=='G-009' for row in result.manual_nodes))
+
+
 class ConnectedRouteBatchTests(unittest.TestCase):
     def setup_case(self):
         m,p,d=fixture()
