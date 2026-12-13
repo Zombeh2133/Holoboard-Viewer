@@ -105,8 +105,19 @@ def preflight(change,meta,data,region,*,server_check=False):
                 if not conditions:
                     issue='Unknown node requirement: '+group;break
                 for condition in conditions:
-                    if condition.get('type')!='CONDITION_TYPE_PLAYER_LEVEL' or condition.get('minMaxType')!='CONDITION_MIN_MAX_TYPE_MIN':
-                        issue='Unsupported node requirement';break
+                    # Older exports use bare enum names; current master
+                    # exports prefix them with protobuf enum type names.
+                    # Both represent the same supported minimum player-level
+                    # requirement. Do not accept other condition kinds.
+                    condition_type=condition.get('type')
+                    comparison=condition.get('minMaxType')
+                    if (condition_type not in (
+                            'CONDITION_TYPE_PLAYER_LEVEL',
+                            'ConditionType_CONDITION_TYPE_PLAYER_LEVEL') or
+                        comparison not in (
+                            'CONDITION_MIN_MAX_TYPE_MIN',
+                            'ConditionMinMaxType_CONDITION_MIN_MAX_TYPE_MIN')):
+                        issue='Unsupported node requirement: '+str(condition_type);break
                     if level is None or level<int(condition['min']):
                         issue='Requires player level '+str(condition['min']);break
                 if issue:break

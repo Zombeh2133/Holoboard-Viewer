@@ -167,3 +167,12 @@ If the game returns **gRPC status 3 (INVALID_ARGUMENT)**, the tool first reads t
 A new, always-visible **Manual actions** tab beside Proposed changes, Materials and Activity log lists **every** blocked, unsupported, skipped, server-rejected or deferred requested node and any required connector socket absent from the JSON. Each row contains the Holomem name and ID, node ID, operation and full reason. There is **no 10/12/125-item display cap**: use the scrollbars to browse all rows, **Copy full manual list** to copy all entries, or **Save manual list...** to export the complete UTF-8 .txt report. The list is populated on Compare with game and updated after Apply All; incomplete batches automatically open this tab. Once missing nodes are handled manually in the game, click **Compare with game** and Apply All again.
 
 This behavior applies to **Apply all nodes**. **Reset all nodes** is a separate, destructive account-wide workflow with its own stricter preflight and verification; uncertain reset outcomes are not silently skipped. All tests are offline simulations; no live game writes were performed.
+
+
+## v0.3.8 — Recognize current master-data player-level condition enums
+
+Fixes a false "Unsupported node requirement" blocker on ordinary All Members green-board nodes such as **Momosuzu Nene G-009**, G-008, G-010, G-011 and similar level-gated nodes. The master-data exporter now spells enum values as `ConditionType_CONDITION_TYPE_PLAYER_LEVEL` and `ConditionMinMaxType_CONDITION_MIN_MAX_TYPE_MIN`, while older bundled metadata uses the shorter `CONDITION_TYPE_PLAYER_LEVEL` and `CONDITION_MIN_MAX_TYPE_MIN`. Both are the *same player-level minimum requirement*, but the validator previously recognized only the older spelling, incorrectly marking otherwise valid nodes unsupported.
+
+The preflight checker now accepts **both exact variants**, evaluates the required level, and still checks available materials, board points, live geometry, and connector prerequisites. It **does not bypass genuinely unknown condition types**. Tests cover G-009 at player level 30 with the current enum spelling, insufficient levels/cubes, acceptance of older metadata, and rejection of unrelated condition types.
+
+After updating, click **Compare with game** to recalculate status using the corrected validation. Nodes may still be blocked for other legitimate reasons, and normal RPC verification remains in place.
