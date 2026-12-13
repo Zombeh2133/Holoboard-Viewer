@@ -5,7 +5,7 @@ import tkinter as tk
 from tkinter import ttk,filedialog,messagebox
 from board_import import load_profiles,plan,live_state,confirm_single,rpc_request,verify_change,RPC_METHODS
 from board_metadata import Metadata,COLORS
-from board_batch import apply_nodes,node_changes,reset_plan,reset_all_nodes,manual_actions
+from board_batch import apply_nodes,node_changes,reset_plan,reset_all_nodes,manual_actions,green_cube_budget,GREEN_CUBE_ID
 from app_update import VERSION,check as check_app_update,install as install_app_update
 from board_checks import decode_balances,checked_plan,preflight,costs,level_for
 from board_paths import suggest_bridges,suggest_required_socket_unlocks,describe_path_gap,blocked_report
@@ -573,6 +573,27 @@ class App:
         unlocks=sum(c.kind=='release' for c in approved)
         resets=len(approved)-unlocks
         extra_count=sum(len(nodes) for nodes in extra.values())
+        budget=green_cube_budget(meta,snapshot,approved)
+        green_note=''
+        if budget and budget[1]>budget[0]:
+            reset_green_ready=sum(
+                1 for c in approved if c.kind=='reset' and c.ready
+                and any(
+                    rid==GREEN_CUBE_ID
+                    for rid,_qty in (meta.node(c.character,c.socket) or [None]*4+[[]])[4]
+                )
+            )
+            green_note=(
+                f'\nGREEN CUBE SHORTAGE: {budget[0]:,} available vs '
+                f'{budget[1]:,} needed for all requested remaining green unlocks '
+                f'({budget[1]-budget[0]:,} short).\n'
+                f'{reset_green_ready} currently eligible green-node reset(s) '
+                'already scheduled by the JSON will be prioritized before '
+                'unlocking anything. Only approved reset targets will be touched. '
+                'The game may refund fewer cubes than expected or none. '
+                'The app checks the live balance after each verified reset '
+                'and never assumes refunds.\n'
+            )
         auto_socket_count=sum(len(nodes) for nodes in manual_sockets.values())
         socket_note=''
         if auto_socket_count:
@@ -607,7 +628,7 @@ class App:
                 f'{meta.name(cid)} ({reason})' for cid,reason in list(unresolved.items())[:5])+'\n'
         if not messagebox.askyesno('Confirm all node changes',
             f'Account {uid} ({region.upper()})\n\n{unlocks} unlocks and {resets} resets across the planned nodes.\n'
-            +socket_note+additions+unresolved_note+
+            +socket_note+green_note+additions+unresolved_note+
             'Only node writes are sent. Connectors are always manual; resetting occupied sockets may detach them automatically.\n'
             'Board coordinates are an estimate, and the game can reject an inferred path. Materials may be consumed. Refunds are not guaranteed.\n'
             + ('Let game validate uncertain paths applies to individual node tests only; Apply All still requires locally connected paths.\n' if server_check else '')

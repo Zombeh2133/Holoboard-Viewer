@@ -85,6 +85,35 @@ def _unchanged_after_rejection(before, after):
     )
 
 
+GREEN_CUBE_ID = 'item-skill_tree_allmember-1'
+
+
+def _green_cube_cost(meta, change):
+    """Cost of green cubes for one known master-data skill-tree node."""
+    row=meta.node(change.character,change.socket)
+    if row is None:
+        return 0
+    return sum(int(qty) for rid,qty in row[4]
+               if rid==GREEN_CUBE_ID)
+
+
+def green_cube_budget(meta, data, changes):
+    """Current cubes vs total cubes needed for pending desired unlocks.
+
+    This is a planning hint, NOT a predicted balance after reset. Any
+    refunds must be observed in the fresh account read after the RPC.
+    """
+    materials=data.get('materials')
+    if not isinstance(materials,dict):
+        return None
+    available=materials.get(GREEN_CUBE_ID,0)
+    if not isinstance(available,int) or available<0:
+        return None
+    needed=sum(_green_cube_cost(meta,c) for c in changes
+               if c.kind=='release')
+    return available,needed
+
+
 def _apply_order(change,meta):
     """Stable root-out unlock and leaf-in reset preference."""
     x,y=meta.positions(change.character)[change.socket]
@@ -258,17 +287,32 @@ def apply_nodes(profile, snapshot, meta, region, uid, approved, read, modify,
         outstanding_unlock_chars={
             c.character for c in actual.values() if c.kind=='release'
         }
+        budget=green_cube_budget(
+            meta,data,(c for c in actual.values() if key(c) not in rejected))
+        green_shortage=bool(budget and budget[1]>budget[0])
+        # Reset only green-cube nodes already marked for removal by the
+        # imported preset, and only if their reset passes normal preflight.
+        # This is allowed on the same Holomem as a pending unlock because
+        # the local graph has already verified that it won't break the
+        # remaining active board. No speculative full-board reset occurs.
+        green_resets=([
+            c for c in ready if c.kind=='reset' and
+            _green_cube_cost(meta,c)>0
+        ] if green_shortage else [])
+        reset_green_first=bool(green_resets)
         deferred={
             key(c): ('Reset deferred because this Holomem still has requested '
                      'unlocks that cannot safely complete. Finish those '
                      'nodes manually, then Compare with game.')
             for c in ready if c.kind=='reset'
             and c.character in outstanding_unlock_chars
+            and not (reset_green_first and c in green_resets)
         }
         ready=(
-            ready_releases if ready_releases
-            else [c for c in ready if c.kind=='reset'
-                  and key(c) not in deferred]
+            green_resets if reset_green_first else
+            ready_releases if ready_releases else
+            [c for c in ready if c.kind=='reset'
+             and key(c) not in deferred]
         )
         if not ready:
             actions=manual_actions(
@@ -291,7 +335,19 @@ def apply_nodes(profile, snapshot, meta, region, uid, approved, read, modify,
         # do not send a ConnectNode or equip any card.
         socket_ready=[c for c in ready if c.kind=='release'
                       and c.socket in ('S-002','S-003','S-004')]
-        if socket_ready:
+        if reset_green_first:
+            # Restrict even the local same-member batch planner to the
+            # approved green resets, not unrelated or extra removals.
+            green_pending={key(c) for c in green_resets}
+            selected=_make_batch(
+                profile,data,meta,region,green_pending,
+                green_resets,effective_batch_size)
+            manual_progress(
+                f'Green Cube shortage: {budget[0]:,} available vs '
+                f'{budget[1]:,} needed for remaining desired unlocks. '
+                'Performing a preset-approved green-node reset first; '
+                'checking actual refunds after the RPC.')
+        elif socket_ready:
             selected=[min(socket_ready,key=lambda c:(c.character,c.socket))]
         else:
             # Avoid accidentally reincorporating a rejected single-node
@@ -372,6 +428,17 @@ def apply_nodes(profile, snapshot, meta, region, uid, approved, read, modify,
             return BatchResult(updated,applied,total,
                 f'Unexpected live board after {target}; stopped. '
                 'Compare with game before continuing. No automatic retry.',True)
+        if reset_green_first:
+            updated_budget=green_cube_budget(meta,updated,())
+            if updated_budget:
+                manual_progress(
+                    f'Green Cube balance after verified reset: '
+                    f'{updated_budget[0]:,} (was {budget[0]:,}). '
+                    'Remaining unlocks will be checked using live balances.')
+            else:
+                manual_progress(
+                    'Green Cube balance unavailable after reset. '
+                    'No refund is assumed; unsupported unlocks stay blocked.')
         data=updated
         pending.difference_update(key(c) for c in selected)
         applied+=len(selected)
