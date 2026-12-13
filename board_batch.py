@@ -276,10 +276,14 @@ def apply_nodes(profile, snapshot, meta, region, uid, approved, read, modify,
             )
             reason=(
                 f'Finished eligible changes: {applied}/{total} verified; '
-                f'{len(pending)} requested node(s) skipped or deferred. '
+                f'{len(pending)} requested node(s) remaining, skipped or deferred. '
                 f'{len(actions)} manual action(s) listed in Manual actions tab. '
-                'Complete those in game, then Compare with game and Apply All again.'
             )
+            if outstanding_unlock_chars:
+                reason+='Skipped disconnected unlocks and deferred potentially unsafe resets. '
+            if actions:
+                reason+='Example: '+actions[0].reason+' '
+            reason+='Complete those in game, then Compare with game and Apply All again.'
             return BatchResult(data,applied,total,reason,manual_nodes=actions)
 
         # First resolve any currently eligible connector socket purchases.
