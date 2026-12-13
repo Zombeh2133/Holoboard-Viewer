@@ -560,21 +560,15 @@ class App:
         approved=node_changes(checked_plan(profile,snapshot,meta,region,
                                         server_check=False)[0])
         manual_sockets=self.blocked_connector_map(approved)
-        if not any(c.ready and c.kind=='release' for c in approved) and any(c.kind=='release' for c in approved):
-            issues,_=blocked_report(profile,snapshot,meta,approved)
-            first=next((issue for issue in issues if 'connector socket ' in issue.lower()),'')
-            messagebox.showwarning('Unlock path blocked',
-                'No connected node unlocks are eligible. Apply All will not try distant nodes or reset other sockets while those unlocks are blocked.\n\n'
-                + (first+'\n\n' if first else '')
-                + (self.manual_connector_message(manual_sockets) or
-                   'Buy the missing path or connector nodes manually in the game, then Compare with game.'))
-            self.note(self.manual_connector_message(manual_sockets) or
-                      'Unlock path blocked. Buy missing connector/path nodes manually, then Compare with game.')
-            self.tabs.select(self.log_tab)
-            return
         if not any(c.ready for c in approved):
-            messagebox.showinfo('No eligible nodes',
-                'No locally connected node changes are eligible. Use Copy blocked node report to inspect missing paths, levels, materials and connector sockets.')
+            rows=manual_actions(profile,snapshot,meta,approved)
+            self.set_manual_actions(rows)
+            self.tabs.select(self.manual_tab)
+            self.note(f'No eligible writes; {len(rows)} manual node(s) / prerequisite(s) listed.')
+            messagebox.showinfo('Manual action needed',
+                f'No supported node operations are currently eligible. '
+                f'{len(rows)} manual action(s) are listed in the Manual actions tab. '
+                'Complete them in game, then Compare with game.')
             return
         unlocks=sum(c.kind=='release' for c in approved)
         resets=len(approved)-unlocks
@@ -633,7 +627,8 @@ class App:
                     lambda done,total,b:self.q.put(('progress',
                         f'{done}/{total} verified — {b.kind} {meta.name(b.character)} batch of {len(b.nodes)}: '
                         +', '.join(b.nodes[:4])+(' …' if len(b.nodes)>4 else ''))),
-                    server_check=server_check,batch_size=batch_size,auto_routes=auto_routes)
+                    server_check=server_check,batch_size=batch_size,auto_routes=auto_routes,
+                    manual_progress=lambda msg:self.q.put(('progress',msg)))
                 if extra_count:
                     result.reason+=f' {extra_count} inferred bridge nodes were in this session plan only; update the original JSON before re-applying.'
                 if auto_socket_count and not result.uncertain:
@@ -687,10 +682,19 @@ class App:
                         messagebox.showwarning('Batch stopped',f'{result.applied}/{result.total} verified. '+result.reason)
                     else:
                         self.show(result.profile or p,r,result.data)
+                        if result.manual_nodes:
+                            self.set_manual_actions(result.manual_nodes)
+                            self.tabs.select(self.manual_tab)
                         self.note(f'{result.applied}/{result.total} verified. '+result.reason)
-                        if result.applied<result.total:
-                            self.tabs.select(self.log_tab)
-                        messagebox.showinfo('Batch result',f'{result.applied}/{result.total} verified. '+result.reason)
+                        if result.manual_nodes:
+                            self.note(
+                                f'MANUAL NODES: {len(result.manual_nodes)} total. '
+                                'Open Manual actions to view, copy or save every entry.'
+                            )
+                        elif result.applied<result.total:
+                            self.tabs.select(self.manual_tab)
+                        messagebox.showinfo('Batch result',
+                            f'{result.applied}/{result.total} verified. '+result.reason)
                 elif v[0]=='update-check':
                     _,update,silent,error=v
                     if error:
@@ -737,8 +741,17 @@ def offline_smoke_test(marker):
     try:
         app=App(root)
         assert app.meta.positions('chr-00001')
-        assert len(app.tabs.tabs())==3
+        assert len(app.tabs.tabs())==4
         assert app.tabs.tab(app.log_tab,'text')=='Activity log'
+        assert app.tabs.tab(app.manual_tab,'text')=='Manual actions'
+        from board_batch import ManualNode
+        app.set_manual_actions((
+            ManualNode('chr-00001','S-004','Unlock connector','Buy manually'),
+        ))
+        assert len(app.manual_table.get_children())==1
+        assert 'S-004' in app.manual_list_text()
+        app.set_manual_actions(())
+        assert not app.manual_table.get_children()
         app.note('Smoke test log message')
         assert 'Smoke test log message' in app.log.get('1.0','end-1c')
         app.clear_log()
