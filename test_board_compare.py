@@ -55,6 +55,52 @@ class CompareTests(unittest.TestCase):
         self.assertIn('Requires player level',preflight(Change(CID,'S-002','Locked','Unlocked',kind='release'),m,
             {**d,'userCharacterSkillTreeList':[{'characterId':CID,'releasedSkillTreeNodeGroupIds':list(m.positions(CID)),
             'connectedSkillTreeNodeGroupIds':[],'connectedSkillTreeNodeCardIds':[]}]},'us').issue)
+    def test_current_prefixed_level_condition_on_nene_g009(self):
+        # Current public Condition.json uses fully qualified enum labels.
+        # G-009 is an ordinary level-30 green board node, not unsupported.
+        import copy
+        cid='chr-00031'
+        m,p,d=fixture()
+        doc=copy.deepcopy(m.data)
+        group='cd-player_level-30'
+        self.assertEqual(doc['conditions'][group][0]['min'],'30')
+        self.assertEqual(m.node(cid,'G-009')[5],group)
+        d['userProfile']['exp']=next(exp for level,exp in doc['levels']
+                                    if level==30)
+        d['materials']={'item-skill_tree_allmember-1':3772}
+        d['boardPoints']={doc['pointIds'][cid]:142}
+        d['userCharacterSkillTreeList'][0]['characterId']=cid
+        d['userCharacterSkillTreeList'][0]['releasedSkillTreeNodeGroupIds']=[
+            n for n in m.positions(cid) if n!='G-009'
+        ]
+        change=Change(cid,'G-009','Locked','Unlocked',kind='release')
+
+        # The bundled (legacy) enum spelling continues to work.
+        self.assertTrue(preflight(change,m,d,'us').ready)
+
+        cond=doc['conditions'][group][0]
+        cond['type']='ConditionType_CONDITION_TYPE_PLAYER_LEVEL'
+        cond['minMaxType']='ConditionMinMaxType_CONDITION_MIN_MAX_TYPE_MIN'
+        current=Metadata(doc)
+        result=preflight(change,current,d,'us')
+        self.assertTrue(result.ready,result.issue)
+
+        # The new spelling still enforces level and material requirements.
+        d['userProfile']['exp']=next(exp for level,exp in doc['levels']
+                                    if level==29)
+        self.assertIn('Requires player level 30',
+                      preflight(change,current,d,'us').issue)
+        d['userProfile']['exp']=next(exp for level,exp in doc['levels']
+                                    if level==30)
+        d['materials']['item-skill_tree_allmember-1']=79
+        self.assertIn('Insufficient',preflight(change,current,d,'us').issue)
+
+        # A different condition type must not be silently treated as level.
+        d['materials']['item-skill_tree_allmember-1']=3772
+        cond['type']='ConditionType_CONDITION_TYPE_CARD_GET'
+        self.assertIn('Unsupported node requirement',
+                      preflight(change,current,d,'us').issue)
+
     def test_unrelated_disconnected_branch_does_not_block(self):
         m,p,d=fixture()
         d['userCharacterSkillTreeList'][0]['releasedSkillTreeNodeGroupIds'].append('R-009')
