@@ -176,3 +176,14 @@ Fixes a false "Unsupported node requirement" blocker on ordinary All Members gre
 The preflight checker now accepts **both exact variants**, evaluates the required level, and still checks available materials, board points, live geometry, and connector prerequisites. It **does not bypass genuinely unknown condition types**. Tests cover G-009 at player level 30 with the current enum spelling, insufficient levels/cubes, acceptance of older metadata, and rejection of unrelated condition types.
 
 After updating, click **Compare with game** to recalculate status using the corrected validation. Nodes may still be blocked for other legitimate reasons, and normal RPC verification remains in place.
+
+
+## v0.3.9 — Prioritize verified green-node resets when Green Cubes run short
+
+**Apply all nodes** now evaluates the total **Green Cube** cost of remaining desired node unlocks using their current master-data resource requirements (`item-skill_tree_allmember-1`). When that combined cost is greater than the actual live cube balance, the app **first resets eligible green-cost nodes already marked for removal by the imported JSON**, including on a Holomem that also needs new green unlocks. The reset must pass existing dependency/geometry preflight checks. No unrequested nodes are reset; **Reset all nodes** remains a separate, explicitly confirmed operation.
+
+The initial Apply All confirmation shows the Green Cube shortage, the number of eligible approved green-node resets, and a warning that refund amounts are not guaranteed. Resets are verified against the live board just like ordinary operations. After every successful reset RPC, the app **reads Green Cube balances again** and replans the remaining work. The reset does not count as a predicted refund, and unlocks remain blocked if the game refunds too little or nothing; these will appear in **Manual actions**.
+
+When the live balance is already sufficient for all requested Green Cube unlocks, normal unlock-first ordering stays unchanged. If the shortage cannot be addressed by an eligible approved reset, other safe node operations still proceed as usual, without guessing at extra refunds. Existing safeguards for unsupported connectors, unexpected server changes, and uncertain RPC outcomes remain intact.
+
+Offline tests cover a reset supplying the exact missing Green Cubes, a partial refund, no refund, ample initial cubes, a cumulative shortage even when one unlock is individually affordable, and forbidding resets on nodes that are still desired by the preset. No live game writes were performed during development.
