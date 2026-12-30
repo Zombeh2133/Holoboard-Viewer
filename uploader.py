@@ -5,7 +5,8 @@ import tkinter as tk
 from tkinter import ttk,filedialog,messagebox
 from board_import import load_profiles,plan,live_state,confirm_single,rpc_request,verify_change,RPC_METHODS
 from board_metadata import Metadata,COLORS
-from board_connectors import (CONNECT_METHOD, connector_plan, connector_rpc_request, apply_connector_once,
+from board_connectors import (CONNECT_METHOD, PURCHASE_METHOD, connector_plan, connector_rpc_request,
+                              apply_connector_once, socket_purchase_rpc_request, apply_socket_purchase,
                               active_connector_batch_plan, apply_active_connectors)
 from board_batch import apply_nodes,node_changes,reset_plan,reset_all_nodes,manual_actions,green_cube_budget,GREEN_CUBE_ID
 from app_update import VERSION,check as check_app_update,install as install_app_update
@@ -17,14 +18,16 @@ ROOT=Path(__file__).resolve().parent
 UPSTREAM=ROOT/'vendor'/'holodori-profile-export'
 WRITE_METHODS=set(RPC_METHODS.values())
 
-def with_account(region,operation,*,connector_only=False):
+def with_account(region,operation,*,connector_only=False,socket_purchase_only=False):
+    if connector_only and socket_purchase_only:raise ValueError('Choose exactly one connector operation mode')
     if not getattr(sys,'frozen',False):
         if not UPSTREAM.is_dir():raise RuntimeError('Run Setup.bat first.')
         if str(UPSTREAM) not in sys.path:sys.path.insert(0,str(UPSTREAM))
     from holodori_profile_export.client import GameClient
     from holodori_profile_export.sources.steam import read_credential
     from holodori_profile_export import proto,profile,schema
-    allowed_writes={CONNECT_METHOD} if connector_only else WRITE_METHODS
+    allowed_writes=({PURCHASE_METHOD} if socket_purchase_only else
+                    {CONNECT_METHOD} if connector_only else WRITE_METHODS)
     class LimitedClient(GameClient):
         def call(self,method,body=b'',token=None):
             if method not in ({'rpc.api.Auth/Login','rpc.api.Master/Get','rpc.api.User/Get'}|allowed_writes):raise RuntimeError('RPC not allowed')
@@ -39,7 +42,8 @@ def with_account(region,operation,*,connector_only=False):
             data['masterVersion']=client.master_version
             return data
         def modify(change):
-            method,body=(connector_rpc_request(change,proto) if connector_only else rpc_request(change,proto))
+            method,body=(socket_purchase_rpc_request(change,proto) if socket_purchase_only else
+                         connector_rpc_request(change,proto) if connector_only else rpc_request(change,proto))
             return client.call(method,body,token)
         return operation(read,modify)
 
@@ -132,6 +136,9 @@ class App:
         self.apply_connectors_button=ttk.Button(toolbar,text='Apply all active connectors',
             command=self.write_active_connectors,state='disabled')
         self.apply_connectors_button.pack(side='right',padx=4)
+        self.purchase_socket_button=ttk.Button(toolbar,text='Purchase selected socket (test)',
+            command=self.purchase_socket,state='disabled')
+        self.purchase_socket_button.pack(side='right',padx=4)
         frame=ttk.Frame(parent,padding=(10,0,10,10));frame.pack(fill='both',expand=True)
         frame.columnconfigure(0,weight=1);frame.rowconfigure(0,weight=1)
         columns=('character','socket','state','current','requested','status')
@@ -148,7 +155,7 @@ class App:
         ttk.Label(parent,padding=(12,0,12,8),wraplength=1050,
             text='All sockets S-001–S-004 are supported for explicit JSON card assignments. '
                  'Apply all active connectors sends only eligible active placements, one verified RPC at a time. '
-                 'Use Apply selected connector to test a locked socket with a connected path. '
+                 'Locked sockets: use Purchase selected socket (test) first. If verified, apply the card separately. '
                  'Card relocation/removal remains manual; the game may reject a placement.').pack(anchor='w')
     def selected_connector(self):
         sel=self.connector_table.selection()
@@ -168,7 +175,7 @@ class App:
                 'Locked' if c.locked else ('Occupied' if c.before else 'Active / empty'),
                 self.meta.card_name(c.before) if c.before else 'Empty',
                 self.meta.card_name(c.after),
-                c.issue or ('Ready — locked socket experiment' if c.locked else 'Ready — server checks apply')))
+                c.issue or ('Ready — purchase test only' if c.locked else 'Ready — server checks apply')))
         ready=sum(c.ready for c in self.connector_rows)
         bulk=len(active_connector_batch_plan(self.connector_rows))
         self.connector_status.set(f'{len(self.connector_rows)} requested · {ready} eligible · {bulk} active for bulk')
@@ -178,7 +185,7 @@ class App:
     def write_connector(self):
         if self.busy or self.validated is None or self.snapshot is None:return
         change=self.selected_connector()
-        if change is None or not change.ready:return
+        if change is None or not change.ready or change.locked:return
         profile,region,uid=self.validated
         snapshot,meta=self.snapshot,self.meta
         current=meta.card_name(change.before) if change.before else 'Empty'
@@ -189,22 +196,46 @@ class App:
             f'Current: {current}' + (f' ({change.before})' if change.before else ''),
             f'Requested: {requested} ({change.after})',
             '',
-            'Locked socket: ConnectNode may activate this socket and consume the displayed costs.' if change.locked else
             'Active socket: this tests card placement/replacement only.',
         ]
-        if change.locked:
-            lines.extend(f'{name}: need {needed} / own {owned}' for name,needed,owned in costs(meta,change.character,change.socket,snapshot))
         lines.extend(('', 'Send exactly ONE ConnectNode RPC? No other nodes or cards are approved. '
             'The game may reject it or have unverified side effects. Live board and balances will be checked. '
             'No retry or rollback. Close the game before continuing. Unofficial access may violate game rules.'))
         if not messagebox.askyesno('Confirm experimental connector placement','\n'.join(lines)):return
         self.validated=None
-        self.note(f'ConnectNode test: {meta.name(change.character)} / {change.socket} → {change.after} ({"locked" if change.locked else "active"})')
+        self.note(f'ConnectNode test: {meta.name(change.character)} / {change.socket} → {change.after} (active)')
         self.status.set('Rechecking account and testing one connector placement…')
         def job():
             def op(read,modify):
                 return apply_connector_once(profile,snapshot,meta,region,uid,change,read,modify)
             return ('connector',profile,region,with_account(region,op,connector_only=True))
+        self.task(job)
+    def purchase_socket(self):
+        if self.busy or self.validated is None or self.snapshot is None:return
+        change=self.selected_connector()
+        if change is None or not change.ready or not change.locked:return
+        profile,region,uid=self.validated
+        snapshot,meta=self.snapshot,self.meta
+        lines=[
+            f'Account {uid} ({region.upper()})',
+            f'{meta.name(change.character)} ({change.character}) / {change.socket}',
+            'Locked → Active / empty',
+            'Known socket purchase cost:',
+        ]
+        lines.extend(f'{name}: need {needed} / own {owned}' for name,needed,owned in costs(meta,change.character,change.socket,snapshot))
+        lines.extend(('', 'Send exactly ONE ReleaseNode RPC for this socket only? '
+            'No card will be placed. An earlier socket-only request was rejected; this is a controlled test. '
+            'The game may reject it or have unverified side effects. No retries or rollback. '
+            'If the socket is verified active, apply the requested card in a separate confirmation. '
+            'Close the game before continuing. Unofficial access may violate game rules.'))
+        if not messagebox.askyesno('Confirm experimental socket purchase','\n'.join(lines)):return
+        self.validated=None
+        self.note(f'ReleaseNode socket purchase test: {meta.name(change.character)} / {change.socket} (locked → active / empty)')
+        self.status.set('Rechecking account and testing one socket purchase…')
+        def job():
+            def op(read,modify):
+                return apply_socket_purchase(profile,snapshot,meta,region,uid,change,read,modify)
+            return ('socket-purchase',profile,region,change,with_account(region,op,socket_purchase_only=True))
         self.task(job)
     def write_active_connectors(self):
         if self.busy or self.validated is None or self.snapshot is None:return
@@ -362,7 +393,7 @@ class App:
         shown='\n'.join(lines[:12])
         if len(lines)>12:shown+=f'\n... and {len(lines)-12} more members'
         return ('Node batches cannot activate these locked sockets:\n'+shown+
-                '\nIf the JSON specifies a card, try one eligible placement on the Connectors tab. '
+                '\nIf the JSON specifies a card, try Purchase selected socket (test) on the Connectors tab. '
                 'Otherwise activate the socket MANUALLY in game. '
                 'Then select Compare with game and Apply All Nodes again.')
     def build_materials(self,parent):
@@ -422,7 +453,7 @@ class App:
         if change.issue:
             details+='\nBlocked: '+change.issue
         if nid.startswith('S-') and nid!='S-001':
-            details+='\nNode operations never place cards. Try an explicit JSON assignment on the Connectors tab; otherwise activate manually in game.'
+            details+='\nNode operations never place cards. For an explicit JSON assignment, try the separate socket purchase on the Connectors tab; otherwise activate manually in game.'
         if self.snapshot is not None and self.compare_profile is not None and change.kind=='release':
             local,_,_=checked_plan(self.compare_profile,self.snapshot,self.meta,self.region.get())
             if any(row.character==cid and row.socket==nid and row.issue=='Unlock requires a connected neighboring node' for row in local):
@@ -470,7 +501,8 @@ class App:
         self.apply.configure(state='normal' if ok else 'disabled')
         connector=self.selected_connector()
         connector_ok=not self.busy and self.validated is not None and connector is not None and connector.ready
-        self.apply_connector_button.configure(state='normal' if connector_ok else 'disabled')
+        self.apply_connector_button.configure(state='normal' if connector_ok and not connector.locked else 'disabled')
+        self.purchase_socket_button.configure(state='normal' if connector_ok and connector.locked else 'disabled')
         bulk_ok=not self.busy and self.validated is not None and bool(active_connector_batch_plan(self.connector_rows))
         self.apply_connectors_button.configure(state='normal' if bulk_ok else 'disabled')
         all_ok=(not self.busy and self.validated is not None and (
@@ -816,6 +848,23 @@ class App:
                     self.validated=None;self.status.set('Operation failed or unverified. Compare again.');self.note(v)
                     self.tabs.select(self.log_tab)
                     messagebox.showerror('Operation failed',v)
+                elif v[0]=='socket-purchase':
+                    _,p,r,change,result=v
+                    self.note(result.reason)
+                    if result.status=='verified':
+                        self.show(p,r,result.data)
+                        for i,c in enumerate(self.connector_rows):
+                            if (c.character,c.socket)==(change.character,change.socket):
+                                self.connector_table.selection_set(str(i));self.connector_table.focus(str(i))
+                                self.connector_table.see(str(i))
+                                break
+                        self.tabs.select(self.connector_tab)
+                        messagebox.showinfo('Socket purchase test',result.reason)
+                    else:
+                        self.invalidate()
+                        self.status.set(result.reason)
+                        self.tabs.select(self.log_tab)
+                        messagebox.showwarning('Socket purchase test stopped',result.reason)
                 elif v[0]=='connector':
                     _,p,r,result=v
                     self.note(result.reason)
@@ -912,6 +961,7 @@ def gui_smoke_test():
         assert app.tabs.tab(app.connector_tab,'text')=='Connectors (experimental)'
         assert app.apply_connector_button.instate(('disabled',)), 'Connector button must initially be disabled'
         assert app.apply_connectors_button.instate(('disabled',)), 'Bulk connector button must initially be disabled'
+        assert app.purchase_socket_button.instate(('disabled',)), 'Purchase button must initially be disabled'
         cid='chr-00001';card='card-00030-5-uniq-0125-00'
         app.compare_profile={'name':'smoke','characters':{
             cid:{'selectedNodeIds':['S-004'],'connectCards':{'S-004':card}}}}
@@ -926,6 +976,20 @@ def gui_smoke_test():
         assert app.selected_connector().after==card
         assert app.apply_connector_button.instate(('!disabled',)), 'Eligible connector must enable the button'
         assert app.apply_connectors_button.instate(('!disabled',)), 'Eligible active connector must enable bulk button'
+        assert app.purchase_socket_button.instate(('disabled',)), 'An active socket cannot be purchased'
+        # Check real widget states for an eligible locked socket with a complete path.
+        from board_paths import _graph,_route
+        pos=app.meta.positions(cid)
+        route=_route(_graph(pos,{n for n in pos if app.meta.node(cid,n)}),{'S-001'},'S-004')
+        assert route and route[-1]=='S-004'
+        app.snapshot['userCharacterSkillTreeList'][0]['releasedSkillTreeNodeGroupIds']=list(route[:-1])
+        app.snapshot['userProfile']={'exp':next(exp for level,exp in app.meta.data['levels'] if level==30)}
+        app.snapshot['boardPoints']={app.meta.data['pointIds'][cid]:100}
+        app.render_connectors();app.buttons()
+        assert app.selected_connector().locked
+        assert app.purchase_socket_button.instate(('!disabled',)), 'Eligible locked socket must enable purchase'
+        assert app.apply_connector_button.instate(('disabled',)), 'Locked socket cannot equip directly'
+        assert app.apply_connectors_button.instate(('disabled',)), 'Locked socket cannot enter active bulk'
         app.validated=None;app.snapshot=None;app.compare_profile=None
         app.render_connectors();app.buttons()
         assert app.apply_connector_button.instate(('disabled',)), 'Invalidated comparison must disable the connector button'

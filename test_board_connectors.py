@@ -7,6 +7,7 @@ from board_checks import checked_plan
 from board_connectors import (
     CONNECT_METHOD, apply_connector_once, connector_plan, connector_rpc_request,
     verify_connector, active_connector_batch_plan, apply_active_connectors,
+    PURCHASE_METHOD, socket_purchase_rpc_request, apply_socket_purchase, verify_socket_purchase,
 )
 from board_import import CARD_ALIASES, RPC_METHODS, rpc_request
 from board_metadata import Metadata
@@ -45,6 +46,16 @@ def assign(data, *, add_socket=False, spend=False, target=B):
     return updated
 
 
+def purchase(data, *, spend=True):
+    updated=copy.deepcopy(data)
+    board=updated['userCharacterSkillTreeList'][0]
+    if SOCKET not in board['releasedSkillTreeNodeGroupIds']:
+        board['releasedSkillTreeNodeGroupIds'].append(SOCKET)
+    if spend:
+        updated['boardPoints']['skill_tree_point-'+CID]-=1
+    return updated
+
+
 class ConnectTests(unittest.TestCase):
     def select(self, m, p, d):
         changes = connector_plan(p, d, m, 'us')
@@ -77,24 +88,62 @@ class ConnectTests(unittest.TestCase):
                 self.assertEqual(change.before, A if occupied else '')
                 self.assertTrue(verify_connector(change, m, d, assign(d))[0])
 
-    def test_locked_socket_activation_with_explicit_socket_and_cost(self):
-        m, p, d = case(locked=True)
-        change = self.select(m, p, d)
+    def test_purchase_then_approved_separate_card_placement(self):
+        m,p,d=case(locked=True)
+        change=self.select(m,p,d)
         self.assertTrue(change.locked)
-        good = assign(d, add_socket=True, spend=True)
-        self.assertTrue(verify_connector(change, m, d, good)[0])
-        read = Mock(side_effect=[copy.deepcopy(d), good])
-        modify = Mock()
-        result = apply_connector_once(p, d, m, 'us', 'test', change, read, modify)
-        self.assertEqual(result.status, 'verified')
-        self.assertIn('Locked socket is now active', result.reason)
-        self.assertEqual(read.call_count, 2)
+        good=purchase(d)
+        self.assertTrue(verify_socket_purchase(change,m,d,good)[0])
+        read=Mock(side_effect=[copy.deepcopy(d),good])
+        modify=Mock()
+        result=apply_socket_purchase(p,d,m,'us','test',change,read,modify)
+        self.assertEqual(result.status,'verified')
+        self.assertIn('active and empty',result.reason)
+        self.assertEqual(read.call_count,2)
         modify.assert_called_once_with(change)
+        # The card operation requires a distinct, freshly confirmed active change.
+        active=self.select(m,p,good)
+        self.assertFalse(active.locked)
+        sent=Mock()
+        result=apply_connector_once(p,good,m,'us','test',active,
+            Mock(side_effect=[good,assign(good)]),sent)
+        self.assertEqual(result.status,'verified')
+        sent.assert_called_once_with(active)
 
-    def test_connector_mapping_activates_socket_without_released_id(self):
-        m, p, d = case(locked=True)
-        change = self.select(m, p, d)
-        self.assertTrue(verify_connector(change, m, d, assign(d))[0])
+    def test_locked_connectnode_is_no_longer_allowed(self):
+        m,p,d=case(locked=True)
+        change=self.select(m,p,d)
+        modify=Mock()
+        with self.assertRaisesRegex(ValueError,'Purchase a locked socket separately'):
+            apply_connector_once(p,d,m,'us','test',change,lambda:d,modify)
+        modify.assert_not_called()
+        self.assertFalse(verify_connector(change,m,d,assign(d))[0])
+
+    def test_purchase_exact_rpc_and_no_blank_card_or_extra_nodes(self):
+        m,p,d=case(locked=True)
+        change=self.select(m,p,d)
+        class Proto:
+            @staticmethod
+            def string_field(num,value):return (num,value)
+            @staticmethod
+            def message(*fields):return fields
+        self.assertEqual(socket_purchase_rpc_request(change,Proto),
+            (PURCHASE_METHOD,((1,CID),(2,SOCKET))))
+        with self.assertRaises(ValueError):
+            connector_rpc_request(change,Proto)
+        with self.assertRaises(ValueError):
+            socket_purchase_rpc_request(self.select(m,p,purchase(d)),Proto)
+
+    def test_purchase_requires_explicit_released_socket_and_no_card(self):
+        m,p,d=case(locked=True)
+        change=self.select(m,p,d)
+        self.assertFalse(verify_socket_purchase(change,m,d,d)[0])
+        self.assertFalse(verify_socket_purchase(change,m,d,assign(d,add_socket=True))[0])
+        # Empty connector records without a released node are not proof of purchase.
+        empty=copy.deepcopy(d)
+        empty['userCharacterSkillTreeList'][0]['connectedSkillTreeNodeGroupIds']=[SOCKET]
+        empty['userCharacterSkillTreeList'][0]['connectedSkillTreeNodeCardIds']=['']
+        self.assertFalse(verify_socket_purchase(change,m,d,empty)[0])
 
     def test_locked_socket_node_rpc_remains_blocked(self):
         m, p, d = case(locked=True)
@@ -162,10 +211,10 @@ class ConnectTests(unittest.TestCase):
         modify=Mock()
         changed=copy.deepcopy(d);changed['boardPoints']['skill_tree_point-'+CID]-=1
         with self.assertRaisesRegex(ValueError,'changed since Compare'):
-            apply_connector_once(p,d,m,'us','test',change,lambda:changed,modify)
+            apply_socket_purchase(p,d,m,'us','test',change,lambda:changed,modify)
         modify.assert_not_called()
         with self.assertRaisesRegex(ValueError,'changed since Compare'):
-            apply_connector_once(p,d,m,'us','other',change,lambda:d,modify)
+            apply_socket_purchase(p,d,m,'us','other',change,lambda:d,modify)
         modify.assert_not_called()
 
     def test_rejected_unchanged_and_no_retry(self):
@@ -174,7 +223,7 @@ class ConnectTests(unittest.TestCase):
         class GameError(Exception):
             pass
         modify=Mock(side_effect=GameError('HTTP 200, gRPC 3; sensitive token=xxx'))
-        result=apply_connector_once(p,d,m,'us','test',change,lambda:copy.deepcopy(d),modify)
+        result=apply_socket_purchase(p,d,m,'us','test',change,lambda:copy.deepcopy(d),modify)
         self.assertEqual(result.status,'rejected')
         self.assertIn('HTTP 200, gRPC 3',result.reason)
         self.assertNotIn('xxx',result.reason)
@@ -185,7 +234,7 @@ class ConnectTests(unittest.TestCase):
         change=self.select(m,p,d)
         read=Mock(side_effect=[d,assign(d)])
         modify=Mock(side_effect=RuntimeError('gRPC 3'))
-        result=apply_connector_once(p,d,m,'us','test',change,read,modify)
+        result=apply_socket_purchase(p,d,m,'us','test',change,read,modify)
         self.assertEqual(result.status,'uncertain')
         modify.assert_called_once_with(change)
 
@@ -200,11 +249,11 @@ class ConnectTests(unittest.TestCase):
             lambda a:a['userCardList'].pop(),
             lambda a:a['user'].__setitem__('publicUserId','other'),
         ):
-            a=assign(d,add_socket=True)
+            a=purchase(d)
             mutate(a)
             read=Mock(side_effect=[d,a])
             modify=Mock()
-            result=apply_connector_once(p,d,m,'us','test',change,read,modify)
+            result=apply_socket_purchase(p,d,m,'us','test',change,read,modify)
             self.assertEqual(result.status,'uncertain',result.reason)
             modify.assert_called_once_with(change)
 
@@ -214,6 +263,24 @@ class ConnectTests(unittest.TestCase):
         read=Mock(side_effect=[d,OSError('unavailable')])
         modify=Mock()
         result=apply_connector_once(p,d,m,'us','test',change,read,modify)
+        self.assertEqual(result.status,'uncertain')
+        modify.assert_called_once_with(change)
+
+    def test_active_connectnode_rejection_unchanged(self):
+        m,p,d=case()
+        change=self.select(m,p,d)
+        modify=Mock(side_effect=RuntimeError('gRPC 3'))
+        result=apply_connector_once(p,d,m,'us','test',change,lambda:copy.deepcopy(d),modify)
+        self.assertEqual(result.status,'rejected')
+        self.assertIn('ConnectNode rejected',result.reason)
+        modify.assert_called_once_with(change)
+
+    def test_purchase_verification_read_failure(self):
+        m,p,d=case(locked=True)
+        change=self.select(m,p,d)
+        read=Mock(side_effect=[d,OSError('unavailable')])
+        modify=Mock()
+        result=apply_socket_purchase(p,d,m,'us','test',change,read,modify)
         self.assertEqual(result.status,'uncertain')
         modify.assert_called_once_with(change)
 

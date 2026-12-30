@@ -1,12 +1,13 @@
-"""Explicit ConnectNode placements; locked sockets remain single tests."""
+"""Verified card placements and explicitly confirmed single socket purchase tests."""
 from dataclasses import dataclass, replace
 from collections import Counter
 
-from board_import import CARD, CARD_ALIASES, CHAR, live_state
+from board_import import CARD, CARD_ALIASES, CHAR, RPC_METHODS, live_state
 from board_checks import reachable, unlock_requirements
 from board_batch import _safe_rpc_error
 
 CONNECT_METHOD = 'rpc.api.SkillTree/ConnectNode'
+PURCHASE_METHOD = RPC_METHODS['release']
 CONNECTOR_SOCKETS = {'S-001', 'S-002', 'S-003', 'S-004'}
 
 
@@ -87,13 +88,26 @@ def connector_rpc_request(change, proto):
     if (not isinstance(change, ConnectorChange) or not change.ready
             or not CHAR.fullmatch(change.character)
             or change.socket not in CONNECTOR_SOCKETS
-            or (change.socket == 'S-001' and change.locked)
+            or change.locked
             or not CARD.fullmatch(change.after)):
         raise ValueError('Connector placement is not eligible')
     return CONNECT_METHOD, proto.message(
         proto.string_field(1, change.character),
         proto.string_field(2, change.socket),
         proto.string_field(3, change.after),
+    )
+
+
+def socket_purchase_rpc_request(change, proto):
+    """Release exactly one explicitly selected locked non-root connector socket."""
+    if (not isinstance(change, ConnectorChange) or not change.ready or not change.locked
+            or change.before or not CHAR.fullmatch(change.character)
+            or change.socket not in CONNECTOR_SOCKETS - {'S-001'}
+            or not CARD.fullmatch(change.after)):
+        raise ValueError('Socket purchase is not eligible')
+    return PURCHASE_METHOD, proto.message(
+        proto.string_field(1, change.character),
+        proto.string_field(2, change.socket),
     )
 
 
@@ -116,28 +130,7 @@ def _approved_spend(change, meta):
     return limits
 
 
-def verify_connector(change, meta, before, after):
-    """Accept the requested assignment and optional activation of that socket only."""
-    uid, owned, old = live_state(before)
-    new_uid, new_owned, new = live_state(after)
-    if uid != new_uid or owned != new_owned or before.get('masterVersion') != after.get('masterVersion'):
-        return False, 'Account, owned cards or master version changed'
-    if change.character not in old or change.character not in new or set(old) != set(new):
-        return False, 'Live board list changed'
-    old_released, old_cards = old[change.character]
-    released, cards = new[change.character]
-    expected_cards = dict(old_cards)
-    expected_cards[change.socket] = change.after
-    if cards.get(change.socket) != change.after:
-        return False, 'Requested connector card was not placed'
-    if cards != expected_cards:
-        return False, 'Unexpected connector changes on selected board'
-    # An equipped socket counts as active even if the released-node list
-    # omits it. The server may also explicitly add that one socket.
-    if released not in (old_released, old_released | {change.socket}):
-        return False, 'Unexpected node unlocks or resets on selected board'
-    if any(new[cid] != value for cid, value in old.items() if cid != change.character):
-        return False, 'An unrelated board changed'
+def _verify_balances(change, meta, before, after):
     for kind, allowed in _approved_spend(change, meta).items():
         a, b = before.get(kind), after.get(kind)
         if not isinstance(a, dict) or not isinstance(b, dict):
@@ -146,19 +139,74 @@ def verify_connector(change, meta, before, after):
             spent = a.get(rid, 0) - b.get(rid, 0)
             if spent < 0 or spent > allowed.get(rid, 0):
                 return False, 'Unexpected ' + kind + ' balance change'
-    info = ('Locked socket is now active with the requested card.'
-            if change.locked else 'Requested card is equipped in the selected socket.')
-    return True, info
+    return True, ''
 
 
-def apply_connector_once(profile, snapshot, meta, region, expected_uid, change, read, modify):
-    """Recheck the reviewed snapshot, do one write maximum, then verify."""
+def _verify_boards(change, before, after):
+    uid, owned, old = live_state(before)
+    new_uid, new_owned, new = live_state(after)
+    if uid != new_uid or owned != new_owned or before.get('masterVersion') != after.get('masterVersion'):
+        return 'Account, owned cards or master version changed', old, new
+    if change.character not in old or change.character not in new or set(old) != set(new):
+        return 'Live board list changed', old, new
+    if any(new[cid] != value for cid, value in old.items() if cid != change.character):
+        return 'An unrelated board changed', old, new
+    return '', old, new
+
+
+def verify_connector(change, meta, before, after):
+    """Accept only the requested card assignment on an already active socket."""
+    if change.locked:
+        return False, 'Locked sockets must be purchased separately'
+    issue, old, new = _verify_boards(change, before, after)
+    if issue:
+        return False, issue
+    old_released, old_cards = old[change.character]
+    released, cards = new[change.character]
+    expected_cards = dict(old_cards)
+    expected_cards[change.socket] = change.after
+    if cards.get(change.socket) != change.after:
+        return False, 'Requested connector card was not placed'
+    if cards != expected_cards:
+        return False, 'Unexpected connector changes on selected board'
+    if released not in (old_released, old_released | {change.socket}):
+        return False, 'Unexpected node unlocks or resets on selected board'
+    ok, reason = _verify_balances(change, meta, before, after)
+    return (True, 'Requested card is equipped in the selected socket.') if ok else (False, reason)
+
+
+def verify_socket_purchase(change, meta, before, after):
+    """The selected socket must appear unlocked, with no card placement or other writes."""
+    if not change.locked or change.before or change.socket == 'S-001':
+        return False, 'Expected an empty locked non-root socket'
+    issue, old, new = _verify_boards(change, before, after)
+    if issue:
+        return False, issue
+    old_released, old_cards = old[change.character]
+    released, cards = new[change.character]
+    if change.socket in old_released or change.socket in old_cards:
+        return False, 'Socket was already active before the purchase'
+    if change.socket not in released:
+        return False, 'Selected socket was not observed in the released-node list'
+    if released != old_released | {change.socket}:
+        return False, 'Unexpected node unlocks or resets on selected board'
+    if cards != old_cards:
+        return False, 'Unexpected connector card changes during socket purchase'
+    ok, reason = _verify_balances(change, meta, before, after)
+    return (True, 'Selected socket is now active and empty. Select it again to equip the assigned card.') if ok else (False, reason)
+
+
+def _apply_selected(profile, snapshot, meta, region, expected_uid, change, read, modify, *, purchase):
+    """Recheck the reviewed snapshot, do exactly one approved RPC, then verify."""
+    operation = 'ReleaseNode socket purchase' if purchase else 'ConnectNode'
+    verifier = verify_socket_purchase if purchase else verify_connector
+    if not change.ready or purchase != change.locked or (purchase and (change.before or change.socket == 'S-001')):
+        raise ValueError('Purchase a locked socket separately; card placement requires an active socket')
     fresh = read()
     if live_state(fresh)[0] != expected_uid or not snapshot_equal(snapshot, fresh):
-        raise ValueError('Account or board/balances changed since Compare; compare again before placing a card')
-    if not change.ready or change not in connector_plan(profile, fresh, meta, region):
-        raise ValueError('Confirmed connector placement is no longer eligible; compare again')
-    # Validate spend data before any write.
+        raise ValueError('Account or board/balances changed since Compare; compare again before writing')
+    if change not in connector_plan(profile, fresh, meta, region):
+        raise ValueError('Confirmed connector operation is no longer eligible; compare again')
     _approved_spend(change, meta)
     try:
         modify(change)
@@ -170,16 +218,24 @@ def apply_connector_once(profile, snapshot, meta, region, expected_uid, change, 
         except Exception:
             updated, unchanged = None, False
         if 'gRPC 3' in details and unchanged:
-            return ConnectorResult('rejected', f'ConnectNode rejected ({details}); live board and balances confirmed unchanged. Compare with game before another attempt. No automatic retry.', updated)
-        return ConnectorResult('uncertain', f'ConnectNode returned {details}; outcome uncertain. Inspect the game and compare again. No automatic retry.', updated)
+            return ConnectorResult('rejected', f'{operation} rejected ({details}); live board and balances confirmed unchanged. Compare with game before another attempt. No automatic retry.', updated)
+        return ConnectorResult('uncertain', f'{operation} returned {details}; outcome uncertain. Inspect the game and compare again. No automatic retry.', updated)
     try:
         updated = read()
-        ok, reason = verify_connector(change, meta, fresh, updated)
+        ok, reason = verifier(change, meta, fresh, updated)
     except Exception:
-        return ConnectorResult('uncertain', 'ConnectNode was sent, but verification failed. Inspect the game and compare again. No automatic retry.')
+        return ConnectorResult('uncertain', f'{operation} was sent, but verification failed. Inspect the game and compare again. No automatic retry.')
     if not ok:
-        return ConnectorResult('uncertain', 'ConnectNode not verified: ' + reason + '. Inspect the game and compare again. No automatic retry.', updated)
-    return ConnectorResult('verified', 'ConnectNode verified: ' + reason, updated)
+        return ConnectorResult('uncertain', f'{operation} not verified: {reason}. Inspect the game and compare again. No automatic retry.', updated)
+    return ConnectorResult('verified', f'{operation} verified: {reason}', updated)
+
+
+def apply_connector_once(profile, snapshot, meta, region, expected_uid, change, read, modify):
+    return _apply_selected(profile, snapshot, meta, region, expected_uid, change, read, modify, purchase=False)
+
+
+def apply_socket_purchase(profile, snapshot, meta, region, expected_uid, change, read, modify):
+    return _apply_selected(profile, snapshot, meta, region, expected_uid, change, read, modify, purchase=True)
 
 
 @dataclass(frozen=True)
