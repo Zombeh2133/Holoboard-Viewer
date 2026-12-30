@@ -47,7 +47,10 @@ jobs:
           Remove-Item $marker -ErrorAction SilentlyContinue
           $p = Start-Process -FilePath (Resolve-Path 'dist/Holoboard-Viewer.exe') -ArgumentList @('--self-test', ('"' + $marker + '"')) -PassThru
           if (-not $p.WaitForExit(90000)) { Stop-Process -Id $p.Id -Force; throw 'Executable smoke test timed out' }
-          if ($p.ExitCode -ne 0 -or -not (Test-Path $marker) -or (Get-Content $marker -Raw) -ne 'OK') { throw 'Executable smoke test failed' }
+          if ($p.ExitCode -ne 0 -or -not (Test-Path $marker) -or (Get-Content $marker -Raw) -ne 'OK') {
+            if (Test-Path $marker) { Get-Content $marker -Raw | Write-Host }
+            throw "Executable smoke test failed (exit code $($p.ExitCode))"
+          }
       - name: Assemble portable distribution and source
         shell: pwsh
         run: |

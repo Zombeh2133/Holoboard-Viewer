@@ -850,22 +850,19 @@ class App:
                 self.buttons()
         except queue.Empty:pass
         self.root.after(100,self.poll)
-def offline_smoke_test(marker):
-    # Exercise frozen imports and the real GUI without reading credentials or contacting the game.
-    if not getattr(sys,'frozen',False) and str(UPSTREAM) not in sys.path:
-        sys.path.insert(0,str(UPSTREAM))
-    from holodori_profile_export.client import GameClient
-    from holodori_profile_export.sources.steam import read_credential
-    from holodori_profile_export import proto,profile,schema
-    from holodori_asset_tools import api,catalog
+def gui_smoke_test():
+    # Exercise the actual widgets without network access or local credentials.
+    import traceback
     root=tk.Tk()
     root.withdraw()
+    callback_errors=[]
+    root.report_callback_exception=lambda *exc:callback_errors.append(''.join(traceback.format_exception(*exc)))
     try:
         app=App(root)
         assert app.meta.positions('chr-00001')
         assert len(app.tabs.tabs())==5
         assert app.tabs.tab(app.connector_tab,'text')=='Connectors (experimental)'
-        assert app.apply_connector_button.cget('state')=='disabled'
+        assert app.apply_connector_button.instate(('disabled',)), 'Connector button must initially be disabled'
         cid='chr-00001';card='card-00030-5-uniq-0125-00'
         app.compare_profile={'name':'smoke','characters':{
             cid:{'selectedNodeIds':['S-004'],'connectCards':{'S-004':card}}}}
@@ -878,10 +875,10 @@ def offline_smoke_test(marker):
         app.render_connectors();app.buttons()
         assert len(app.connector_table.get_children())==1
         assert app.selected_connector().after==card
-        assert app.apply_connector_button.cget('state')=='normal'
+        assert app.apply_connector_button.instate(('!disabled',)), 'Eligible connector must enable the button'
         app.validated=None;app.snapshot=None;app.compare_profile=None
         app.render_connectors();app.buttons()
-        assert app.apply_connector_button.cget('state')=='disabled'
+        assert app.apply_connector_button.instate(('disabled',)), 'Invalidated comparison must disable the connector button'
         assert app.tabs.tab(app.log_tab,'text')=='Activity log'
         assert app.tabs.tab(app.manual_tab,'text')=='Manual actions'
         from board_batch import ManualNode
@@ -901,12 +898,31 @@ def offline_smoke_test(marker):
         assert not app.auto_routes.get()
         assert app.meta.card_name('card-00030-5-uniq-0125-00')!='card-00030-5-uniq-0125-00'
         root.update_idletasks()
+        if callback_errors:
+            raise RuntimeError('Tk callback failed: '+callback_errors[0])
     finally:
         root.destroy()
+
+def offline_smoke_test(marker):
+    # The frozen, windowed executable must exit rather than show a modal
+    # unhandled-exception dialog in CI. Always leave a diagnostic marker.
+    import traceback
+    try:
+        if not getattr(sys,'frozen',False) and str(UPSTREAM) not in sys.path:
+            sys.path.insert(0,str(UPSTREAM))
+        from holodori_profile_export.client import GameClient
+        from holodori_profile_export.sources.steam import read_credential
+        from holodori_profile_export import proto,profile,schema
+        from holodori_asset_tools import api,catalog
+        gui_smoke_test()
+    except Exception:
+        Path(marker).write_text('ERROR\n'+traceback.format_exc(),encoding='utf-8')
+        return 1
     Path(marker).write_text('OK',encoding='utf-8')
+    return 0
 
 if __name__=='__main__':
     if len(sys.argv)==3 and sys.argv[1]=='--self-test':
-        offline_smoke_test(sys.argv[2])
+        sys.exit(offline_smoke_test(sys.argv[2]))
     else:
         root=tk.Tk();App(root);root.mainloop()
