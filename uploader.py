@@ -1,10 +1,11 @@
-"""Windows GUI for Hoshidori node-only import and account-wide reset."""
+"""Windows GUI for Hoshidori node import, reset and single-connector experiments."""
 import sys,threading,queue
 from pathlib import Path
 import tkinter as tk
 from tkinter import ttk,filedialog,messagebox
 from board_import import load_profiles,plan,live_state,confirm_single,rpc_request,verify_change,RPC_METHODS
 from board_metadata import Metadata,COLORS
+from board_connectors import CONNECT_METHOD, connector_plan, connector_rpc_request, apply_connector_once
 from board_batch import apply_nodes,node_changes,reset_plan,reset_all_nodes,manual_actions,green_cube_budget,GREEN_CUBE_ID
 from app_update import VERSION,check as check_app_update,install as install_app_update
 from board_checks import decode_balances,checked_plan,preflight,costs,level_for
@@ -15,16 +16,17 @@ ROOT=Path(__file__).resolve().parent
 UPSTREAM=ROOT/'vendor'/'holodori-profile-export'
 WRITE_METHODS=set(RPC_METHODS.values())
 
-def with_account(region,operation):
+def with_account(region,operation,*,connector_only=False):
     if not getattr(sys,'frozen',False):
         if not UPSTREAM.is_dir():raise RuntimeError('Run Setup.bat first.')
         if str(UPSTREAM) not in sys.path:sys.path.insert(0,str(UPSTREAM))
     from holodori_profile_export.client import GameClient
     from holodori_profile_export.sources.steam import read_credential
     from holodori_profile_export import proto,profile,schema
+    allowed_writes={CONNECT_METHOD} if connector_only else WRITE_METHODS
     class LimitedClient(GameClient):
         def call(self,method,body=b'',token=None):
-            if method not in ({'rpc.api.Auth/Login','rpc.api.Master/Get','rpc.api.User/Get'}|WRITE_METHODS):raise RuntimeError('RPC not allowed')
+            if method not in ({'rpc.api.Auth/Login','rpc.api.Master/Get','rpc.api.User/Get'}|allowed_writes):raise RuntimeError('RPC not allowed')
             return super().call(method,body,token)
     with LimitedClient(region) as client:
         token=client.auth_login(read_credential())
@@ -36,7 +38,7 @@ def with_account(region,operation):
             data['masterVersion']=client.master_version
             return data
         def modify(change):
-            method,body=rpc_request(change,proto)
+            method,body=(connector_rpc_request(change,proto) if connector_only else rpc_request(change,proto))
             return client.call(method,body,token)
         return operation(read,modify)
 
@@ -84,6 +86,7 @@ class App:
         self.tabs=ttk.Notebook(root);self.tabs.pack(fill='both',expand=True,padx=8,pady=4)
         changes_tab=ttk.Frame(self.tabs);self.tabs.add(changes_tab,text='Proposed changes')
         self.manual_tab=ttk.Frame(self.tabs);self.tabs.add(self.manual_tab,text='Manual actions')
+        self.connector_tab=ttk.Frame(self.tabs);self.tabs.add(self.connector_tab,text='Connectors (experimental)')
         materials_tab=ttk.Frame(self.tabs);self.tabs.add(materials_tab,text='Materials')
         self.log_tab=ttk.Frame(self.tabs);self.tabs.add(self.log_tab,text='Activity log')
         columns=('character','node','effect','operation','before','after','status')
@@ -110,12 +113,94 @@ class App:
         ttk.Label(detail,text='Filled = unlocked now | hollow = locked | gold ring = selected\nSquare = connector socket; diagram uses actual grid coordinates, not game artwork.',wraplength=650).pack(anchor='w',pady=5)
         self.manual_rows=()
         self.build_manual_tab(self.manual_tab)
+        self.build_connector_tab(self.connector_tab)
         self.build_materials(materials_tab)
         self.build_log(self.log_tab)
-        ttk.Label(root,text='Only nodes are changed. Connector sockets must be activated manually in game. Every RPC batch is verified.',padding=8).pack(fill='x')
+        ttk.Label(root,text='Node batches do not equip cards. Use Connectors for one experimental confirmed card placement. Every write is verified.',padding=8).pack(fill='x')
         root.after(100,self.poll)
         root.after(250,self.refresh_metadata)
         if getattr(sys,'frozen',False):root.after(700,self.startup_update_check)
+    def build_connector_tab(self,parent):
+        self.connector_rows=[]
+        toolbar=ttk.Frame(parent,padding=(12,8));toolbar.pack(fill='x')
+        self.connector_status=tk.StringVar(value='Compare with game to read connector assignments.')
+        ttk.Label(toolbar,textvariable=self.connector_status).pack(side='left')
+        self.apply_connector_button=ttk.Button(toolbar,text='Apply selected connector',
+            command=self.write_connector,state='disabled')
+        self.apply_connector_button.pack(side='right',padx=4)
+        frame=ttk.Frame(parent,padding=(10,0,10,10));frame.pack(fill='both',expand=True)
+        frame.columnconfigure(0,weight=1);frame.rowconfigure(0,weight=1)
+        columns=('character','socket','state','current','requested','status')
+        self.connector_table=ttk.Treeview(frame,columns=columns,show='headings',selectmode='browse')
+        for col,width in zip(columns,(200,65,105,240,240,330)):
+            self.connector_table.heading(col,text=col.title())
+            self.connector_table.column(col,width=width,anchor='w',minwidth=55)
+        self.connector_table.grid(row=0,column=0,sticky='nsew')
+        sy=ttk.Scrollbar(frame,orient='vertical',command=self.connector_table.yview)
+        sx=ttk.Scrollbar(frame,orient='horizontal',command=self.connector_table.xview)
+        sy.grid(row=0,column=1,sticky='ns');sx.grid(row=1,column=0,sticky='ew')
+        self.connector_table.configure(yscrollcommand=sy.set,xscrollcommand=sx.set)
+        self.connector_table.bind('<<TreeviewSelect>>',lambda _:self.buttons())
+        ttk.Label(parent,padding=(12,0,12,8),wraplength=1050,
+            text='Only explicit JSON card assignments are listed. Select an eligible non-root socket. '
+                 'Locked sockets are experimental: ConnectNode may activate the socket and equip the card, '
+                 'or the game may reject it. Root changes, card relocation/removal and bulk placements remain manual. '
+                 'Unlock any missing connecting path first.').pack(anchor='w')
+    def selected_connector(self):
+        sel=self.connector_table.selection()
+        if not sel:return None
+        i=int(sel[0])
+        return self.connector_rows[i] if 0<=i<len(self.connector_rows) else None
+    def render_connectors(self):
+        self.connector_rows=[]
+        self.connector_table.delete(*self.connector_table.get_children())
+        if self.snapshot is None or self.compare_profile is None:
+            self.connector_status.set('Compare with game to read connector assignments.')
+            return
+        self.connector_rows=connector_plan(self.compare_profile,self.snapshot,self.meta,self.region.get())
+        for i,c in enumerate(self.connector_rows):
+            self.connector_table.insert('', 'end',iid=str(i),values=(
+                self.meta.name(c.character),c.socket,
+                'Locked' if c.locked else ('Occupied' if c.before else 'Active / empty'),
+                self.meta.card_name(c.before) if c.before else 'Empty',
+                self.meta.card_name(c.after),
+                c.issue or ('Ready — locked socket experiment' if c.locked else 'Ready — server checks apply')))
+        ready=sum(c.ready for c in self.connector_rows)
+        self.connector_status.set(f'{len(self.connector_rows)} requested placement(s) · {ready} eligible')
+        first=next((i for i,c in enumerate(self.connector_rows) if c.ready),None)
+        if first is not None:
+            self.connector_table.selection_set(str(first));self.connector_table.focus(str(first))
+    def write_connector(self):
+        if self.busy or self.validated is None or self.snapshot is None:return
+        change=self.selected_connector()
+        if change is None or not change.ready:return
+        profile,region,uid=self.validated
+        snapshot,meta=self.snapshot,self.meta
+        current=meta.card_name(change.before) if change.before else 'Empty'
+        requested=meta.card_name(change.after)
+        lines=[
+            f'Account {uid} ({region.upper()})',
+            f'{meta.name(change.character)} ({change.character}) / {change.socket}',
+            f'Current: {current}' + (f' ({change.before})' if change.before else ''),
+            f'Requested: {requested} ({change.after})',
+            '',
+            'Locked socket: ConnectNode may activate this socket and consume the displayed costs.' if change.locked else
+            'Active socket: this tests card placement/replacement only.',
+        ]
+        if change.locked:
+            lines.extend(f'{name}: need {needed} / own {owned}' for name,needed,owned in costs(meta,change.character,change.socket,snapshot))
+        lines.extend(('', 'Send exactly ONE ConnectNode RPC? No other nodes or cards are approved. '
+            'The game may reject it or have unverified side effects. Live board and balances will be checked. '
+            'No retry or rollback. Close the game before continuing. Unofficial access may violate game rules.'))
+        if not messagebox.askyesno('Confirm experimental connector placement','\n'.join(lines)):return
+        self.validated=None
+        self.note(f'ConnectNode test: {meta.name(change.character)} / {change.socket} → {change.after} ({"locked" if change.locked else "active"})')
+        self.status.set('Rechecking account and testing one connector placement…')
+        def job():
+            def op(read,modify):
+                return apply_connector_once(profile,snapshot,meta,region,uid,change,read,modify)
+            return ('connector',profile,region,with_account(region,op,connector_only=True))
+        self.task(job)
     def build_manual_tab(self,parent):
         controls=ttk.Frame(parent,padding=(12,8));controls.pack(fill='x')
         self.manual_title=tk.StringVar(
@@ -243,9 +328,10 @@ class App:
             lines.append(f'{self.meta.name(cid)} ({cid}): '+', '.join(sorted(nodes)))
         shown='\n'.join(lines[:12])
         if len(lines)>12:shown+=f'\n... and {len(lines)-12} more members'
-        return ('Buy these connector socket nodes MANUALLY in the game '
-                '(no card needs to be equipped):\n'+shown+
-                '\nThen select Compare with game and Apply All Nodes again.')
+        return ('Node batches cannot activate these locked sockets:\n'+shown+
+                '\nIf the JSON specifies a card, try one eligible placement on the Connectors tab. '
+                'Otherwise activate the socket MANUALLY in game. '
+                'Then select Compare with game and Apply All Nodes again.')
     def build_materials(self,parent):
         self.material_summary=tk.StringVar(value='Compare with the game to read actual balances.')
         ttk.Label(parent,textvariable=self.material_summary,padding=8).pack(fill='x')
@@ -303,7 +389,7 @@ class App:
         if change.issue:
             details+='\nBlocked: '+change.issue
         if nid.startswith('S-') and nid!='S-001':
-            details+='\nConnector socket unlock/reset only. Card placement and removal remain manual in game.'
+            details+='\nNode operations never place cards. Try an explicit JSON assignment on the Connectors tab; otherwise activate manually in game.'
         if self.snapshot is not None and self.compare_profile is not None and change.kind=='release':
             local,_,_=checked_plan(self.compare_profile,self.snapshot,self.meta,self.region.get())
             if any(row.character==cid and row.socket==nid and row.issue=='Unlock requires a connected neighboring node' for row in local):
@@ -349,6 +435,9 @@ class App:
         change=self.selected_change()
         ok=not self.busy and self.validated is not None and change is not None and change.ready
         self.apply.configure(state='normal' if ok else 'disabled')
+        connector=self.selected_connector()
+        connector_ok=not self.busy and self.validated is not None and connector is not None and connector.ready
+        self.apply_connector_button.configure(state='normal' if connector_ok else 'disabled')
         all_ok=(not self.busy and self.validated is not None and (
             any(c.ready for c in node_changes(self.changes)) or
             ((self.bridge_mode.get() or self.auto_routes.get())
@@ -390,7 +479,7 @@ class App:
     def invalidate(self):
         self.validated=None;self.changes=[];self.snapshot=None;self.compare_profile=None
         self.set_manual_actions(())
-        self.render_materials()
+        self.render_materials();self.render_connectors()
         self.table.delete(*self.table.get_children());self.boards={};self.buttons();self.render_preview()
         if self.profiles:
             p=self.profiles[self.selection.current()]
@@ -412,7 +501,7 @@ class App:
         profile=self.profiles[self.selection.current()];region=self.region.get()
         self.validated=None;self.snapshot=None;self.compare_profile=None;self.changes=[];self.boards={}
         self.set_manual_actions(())
-        self.table.delete(*self.table.get_children());self.render_materials();self.render_preview()
+        self.table.delete(*self.table.get_children());self.render_materials();self.render_connectors();self.render_preview()
         self.status.set('Reading live board state…')
         def job():
             data=with_account(region,lambda read,connect:read())
@@ -430,7 +519,7 @@ class App:
         uid,_,self.boards=live_state(data);self.changes,add,remove=checked_plan(display_profile,data,self.meta,region,server_check=self.server_check.get());self.validated=(profile,region,uid)
         self.changes=[c for c in self.changes if c.before!=c.after]
         self.snapshot=data;self.compare_profile=profile
-        self.render_materials()
+        self.render_materials();self.render_connectors()
         self.table.delete(*self.table.get_children())
         strict={ (c.kind,c.character,c.socket):c for c in checked_plan(display_profile,data,self.meta,region)[0] }
         for i,c in enumerate(self.changes):
@@ -446,7 +535,7 @@ class App:
         sockets=sum(c.ready and c.kind=='release' and c.socket.startswith('S-') for c in self.changes)
         blocked_sockets=self.blocked_connector_map(self.changes)
         missing_sockets=sum(len(nodes) for nodes in blocked_sockets.values())
-        self.status.set(f"{data.get('userProfile',{}).get('name','')} · {uid} · {region.upper()} | {add} JSON node additions, {remove} removals; {missing_sockets} locked connector socket(s) need in-game activation")
+        self.status.set(f"{data.get('userProfile',{}).get('name','')} · {uid} · {region.upper()} | {add} JSON node additions, {remove} removals; {missing_sockets} locked connector socket(s) block node operations")
         if blocked_sockets:
             self.note(self.manual_connector_message(blocked_sockets))
         else:
@@ -629,7 +718,7 @@ class App:
         if not messagebox.askyesno('Confirm all node changes',
             f'Account {uid} ({region.upper()})\n\n{unlocks} unlocks and {resets} resets across the planned nodes.\n'
             +socket_note+green_note+additions+unresolved_note+
-            'Only node writes are sent. Connectors are always manual; resetting occupied sockets may detach them automatically.\n'
+            'Only node writes are sent in this batch. Use Connectors separately for card placement; resetting occupied sockets may detach them automatically.\n'
             'Board coordinates are an estimate, and the game can reject an inferred path. Materials may be consumed. Refunds are not guaranteed.\n'
             + ('Let game validate uncertain paths applies to individual node tests only; Apply All still requires locally connected paths.\n' if server_check else '')
             + (('CONNECTED ROUTE BATCHES: Group up to '+str(batch_size)+' already-approved nodes in root-to-target order and send the complete node list in a ReleaseNode request. The game UI may calculate a cheap route, but the RPC is NOT assumed to auto-purchase unlisted nodes. No extra nodes outside this approved plan are purchased deliberately.\n')
@@ -692,11 +781,23 @@ class App:
                     self.validated=None;self.status.set('Operation failed or unverified. Compare again.');self.note(v)
                     self.tabs.select(self.log_tab)
                     messagebox.showerror('Operation failed',v)
+                elif v[0]=='connector':
+                    _,p,r,result=v
+                    self.note(result.reason)
+                    if result.status=='verified':
+                        self.show(p,r,result.data)
+                        self.tabs.select(self.connector_tab)
+                        messagebox.showinfo('Connector test',result.reason)
+                    else:
+                        self.invalidate()
+                        self.status.set(result.reason)
+                        self.tabs.select(self.log_tab)
+                        messagebox.showwarning('Connector test stopped',result.reason)
                 elif v[0]=='batch':
                     _,p,r,result=v
                     if result.uncertain:
                         self.validated=None;self.snapshot=None;self.compare_profile=None;self.changes=[];self.boards={}
-                        self.table.delete(*self.table.get_children());self.render_materials();self.render_preview()
+                        self.table.delete(*self.table.get_children());self.render_materials();self.render_connectors();self.render_preview()
                         self.status.set(result.reason)
                         self.note(f'{result.applied}/{result.total} verified. '+result.reason)
                         self.tabs.select(self.log_tab)
@@ -762,7 +863,25 @@ def offline_smoke_test(marker):
     try:
         app=App(root)
         assert app.meta.positions('chr-00001')
-        assert len(app.tabs.tabs())==4
+        assert len(app.tabs.tabs())==5
+        assert app.tabs.tab(app.connector_tab,'text')=='Connectors (experimental)'
+        assert app.apply_connector_button.cget('state')=='disabled'
+        cid='chr-00001';card='card-00030-5-uniq-0125-00'
+        app.compare_profile={'name':'smoke','characters':{
+            cid:{'selectedNodeIds':['S-004'],'connectCards':{'S-004':card}}}}
+        app.snapshot={'user':{'publicUserId':'smoke'},'userCardList':[{'cardId':card}],
+            'userCharacterSkillTreeList':[{'characterId':cid,
+                'releasedSkillTreeNodeGroupIds':['S-004'],
+                'connectedSkillTreeNodeGroupIds':[],'connectedSkillTreeNodeCardIds':[]}],
+            'masterVersion':app.meta.data['masterVersion'],'materials':{},'boardPoints':{}}
+        app.validated=(app.compare_profile,'us','smoke')
+        app.render_connectors();app.buttons()
+        assert len(app.connector_table.get_children())==1
+        assert app.selected_connector().after==card
+        assert app.apply_connector_button.cget('state')=='normal'
+        app.validated=None;app.snapshot=None;app.compare_profile=None
+        app.render_connectors();app.buttons()
+        assert app.apply_connector_button.cget('state')=='disabled'
         assert app.tabs.tab(app.log_tab,'text')=='Activity log'
         assert app.tabs.tab(app.manual_tab,'text')=='Manual actions'
         from board_batch import ManualNode

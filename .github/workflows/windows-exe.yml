@@ -34,7 +34,7 @@ jobs:
           python -m pip install -r vendor/holodori-profile-export/requirements.txt "pyinstaller>=6.11,<7"
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
       - name: Offline regression tests
-        run: python -m unittest -v test_board_import test_board_metadata test_board_compare test_batch_update
+        run: python -m unittest -v test_board_import test_board_metadata test_board_compare test_batch_update test_board_paths test_board_connectors
       - name: Package standalone GUI
         shell: pwsh
         run: |

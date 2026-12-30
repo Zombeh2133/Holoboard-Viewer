@@ -64,6 +64,42 @@ def costs(meta,cid,nid,data):
         result.append(('Board points',int(row[3]),None if points is None or not pid else points.get(pid,0)))
     return result
 
+def unlock_requirements(meta,cid,nid,data):
+    """Known master-data level and cost requirements, without path or RPC assumptions."""
+    row=meta.node(cid,nid)
+    if row is None:return "Node not found in current metadata"
+    issue=""
+    level=level_for(meta,data)
+    groups=row[6] if len(row)>6 else ([row[5]] if row[5] else [])
+    for group in groups:
+        conditions=meta.data.get('conditions',{}).get(group,[])
+        if not conditions:
+            issue='Unknown node requirement: '+group;break
+        for condition in conditions:
+            # Older exports use bare enum names; current master
+            # exports prefix them with protobuf enum type names.
+            # Both represent the same supported minimum player-level
+            # requirement. Do not accept other condition kinds.
+            condition_type=condition.get('type')
+            comparison=condition.get('minMaxType')
+            if (condition_type not in (
+                    'CONDITION_TYPE_PLAYER_LEVEL',
+                    'ConditionType_CONDITION_TYPE_PLAYER_LEVEL') or
+                comparison not in (
+                    'CONDITION_MIN_MAX_TYPE_MIN',
+                    'ConditionMinMaxType_CONDITION_MIN_MAX_TYPE_MIN')):
+                issue='Unsupported node requirement: '+str(condition_type);break
+            if level is None or level<int(condition['min']):
+                issue='Requires player level '+str(condition['min']);break
+        if issue:break
+    if not issue:
+        for name,needed,available in costs(meta,cid,nid,data):
+            if available is None:
+                issue='Balance unavailable: '+name;break
+            if available<needed:
+                issue=f'Insufficient {name}: {available}/{needed}';break
+    return issue
+
 def preflight(change,meta,data,region,*,server_check=False):
     if change.issue:return change
     from board_import import live_state
@@ -96,37 +132,8 @@ def preflight(change,meta,data,region,*,server_check=False):
             if not server_check and (not root_before <= root_after or split):
                 issue='Reset may disconnect dependent nodes'
         elif change.kind=='release':
-            # Hard requirements are checked before inferred geometry so a missing
-            # path never hides a real resource, level or metadata blocker.
-            level=level_for(meta,data)
-            groups=row[6] if len(row)>6 else ([row[5]] if row[5] else [])
-            for group in groups:
-                conditions=meta.data.get('conditions',{}).get(group,[])
-                if not conditions:
-                    issue='Unknown node requirement: '+group;break
-                for condition in conditions:
-                    # Older exports use bare enum names; current master
-                    # exports prefix them with protobuf enum type names.
-                    # Both represent the same supported minimum player-level
-                    # requirement. Do not accept other condition kinds.
-                    condition_type=condition.get('type')
-                    comparison=condition.get('minMaxType')
-                    if (condition_type not in (
-                            'CONDITION_TYPE_PLAYER_LEVEL',
-                            'ConditionType_CONDITION_TYPE_PLAYER_LEVEL') or
-                        comparison not in (
-                            'CONDITION_MIN_MAX_TYPE_MIN',
-                            'ConditionMinMaxType_CONDITION_MIN_MAX_TYPE_MIN')):
-                        issue='Unsupported node requirement: '+str(condition_type);break
-                    if level is None or level<int(condition['min']):
-                        issue='Requires player level '+str(condition['min']);break
-                if issue:break
-            if not issue:
-                for name,needed,available in costs(meta,cid,nid,data):
-                    if available is None:
-                        issue='Balance unavailable: '+name;break
-                    if available<needed:
-                        issue=f'Insufficient {name}: {available}/{needed}';break
+            # Hard requirements take precedence over inferred path warnings.
+            issue=unlock_requirements(meta,cid,nid,data)
             if not issue and nid in ('S-002','S-003','S-004'):
                 issue=('Empty connector socket activation requires in-game action; '
                        'ReleaseNode was rejected for S-004 (gRPC 3). '
