@@ -1,12 +1,13 @@
-"""Explicit, single-card ConnectNode experiment; no batch or removal writes."""
+"""Explicit ConnectNode placements; locked sockets remain single tests."""
 from dataclasses import dataclass, replace
+from collections import Counter
 
 from board_import import CARD, CARD_ALIASES, CHAR, live_state
 from board_checks import reachable, unlock_requirements
 from board_batch import _safe_rpc_error
 
 CONNECT_METHOD = 'rpc.api.SkillTree/ConnectNode'
-EXPERIMENTAL_SOCKETS = {'S-002', 'S-003', 'S-004'}
+CONNECTOR_SOCKETS = {'S-001', 'S-002', 'S-003', 'S-004'}
 
 
 @dataclass(frozen=True)
@@ -48,8 +49,8 @@ def connector_plan(profile, data, meta, region):
                 issue = 'JP connector rules are not verified'
             elif not data.get('masterVersion') or data['masterVersion'] != meta.data.get('masterVersion'):
                 issue = 'Live master version differs or is unavailable; refresh metadata'
-            elif socket not in EXPERIMENTAL_SOCKETS:
-                issue = 'Center socket S-001 is excluded from this experiment'
+            elif socket not in CONNECTOR_SOCKETS:
+                issue = 'Unknown connector socket'
             elif not CHAR.fullmatch(cid) or cid not in boards:
                 issue = 'No live board for character'
             elif not CARD.fullmatch(target) or target not in meta.data.get('cards', {}):
@@ -85,7 +86,8 @@ def connector_rpc_request(change, proto):
     """The exact three scalar fields from SkillTreeConnectNodeRequest."""
     if (not isinstance(change, ConnectorChange) or not change.ready
             or not CHAR.fullmatch(change.character)
-            or change.socket not in EXPERIMENTAL_SOCKETS
+            or change.socket not in CONNECTOR_SOCKETS
+            or (change.socket == 'S-001' and change.locked)
             or not CARD.fullmatch(change.after)):
         raise ValueError('Connector placement is not eligible')
     return CONNECT_METHOD, proto.message(
@@ -178,3 +180,50 @@ def apply_connector_once(profile, snapshot, meta, region, expected_uid, change, 
     if not ok:
         return ConnectorResult('uncertain', 'ConnectNode not verified: ' + reason + '. Inspect the game and compare again. No automatic retry.', updated)
     return ConnectorResult('verified', 'ConnectNode verified: ' + reason, updated)
+
+
+@dataclass(frozen=True)
+class ConnectorBatchResult:
+    status: str
+    reason: str
+    data: dict | None
+    applied: int
+    total: int
+
+
+def active_connector_batch_plan(changes):
+    """Select eligible active sockets only; do not guess which duplicate target wins."""
+    eligible = [c for c in changes if c.ready and not c.locked]
+    counts = Counter(c.after for c in eligible)
+    return tuple(c for c in eligible if counts[c.after] == 1)
+
+
+def apply_active_connectors(profile, snapshot, meta, region, expected_uid, approved,
+                            read, modify, cancelled=lambda: False, progress=lambda _: None):
+    """Apply only the reviewed, eligible active socket assignments, one verified RPC at a time."""
+    approved = tuple(approved)
+    total = len(approved)
+    current = snapshot
+    allowed = set(active_connector_batch_plan(connector_plan(profile, snapshot, meta, region)))
+    if (not approved or len(set(approved)) != total or any(c not in allowed for c in approved)):
+        raise ValueError('Invalid active connector batch; compare again')
+    done = 0
+    for change in approved:
+        if cancelled():
+            return ConnectorBatchResult('cancelled', 'Stopped between verified connector writes.',
+                                        current, done, total)
+        progress(f'{done}/{total} verified — ConnectNode: {meta.name(change.character)} / {change.socket} → {change.after}')
+        try:
+            result = apply_connector_once(profile, current, meta, region, expected_uid,
+                                          change, read, modify)
+        except Exception as exc:
+            return ConnectorBatchResult('uncertain',
+                'Connector batch could not revalidate the next placement (' + _safe_rpc_error(exc) +
+                '). Compare with game again. No automatic retry.', None, done, total)
+        progress(result.reason)
+        if result.status != 'verified':
+            return ConnectorBatchResult(result.status, result.reason, result.data, done, total)
+        current = result.data
+        done += 1
+    return ConnectorBatchResult('verified', 'All approved active connector placements verified.',
+                                current, done, total)

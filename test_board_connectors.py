@@ -6,7 +6,7 @@ from unittest.mock import Mock
 from board_checks import checked_plan
 from board_connectors import (
     CONNECT_METHOD, apply_connector_once, connector_plan, connector_rpc_request,
-    verify_connector,
+    verify_connector, active_connector_batch_plan, apply_active_connectors,
 )
 from board_import import CARD_ALIASES, RPC_METHODS, rpc_request
 from board_metadata import Metadata
@@ -117,13 +117,19 @@ class ConnectTests(unittest.TestCase):
                 self.assertIn(reason, connector_plan(p, again, m, 'us')[0].issue)
         self.assertIn('JP', connector_plan(p, d, m, 'jp')[0].issue)
 
-    def test_no_implicit_cards_or_root_writes(self):
+    def test_no_implicit_cards_and_root_card_is_active(self):
         m, p, d = case()
         p['characters'][CID]['connectCards'] = {}
         p['characters'][CID]['selectedNodeIds'] = [SOCKET]
         self.assertEqual(connector_plan(p,d,m,'us'), [])
         p['characters'][CID]['connectCards'] = {'S-001': B}
-        self.assertIn('Center socket', connector_plan(p,d,m,'us')[0].issue)
+        c=self.select(m,p,d)
+        self.assertEqual(c.socket,'S-001')
+        self.assertFalse(c.locked)
+        after=copy.deepcopy(d)
+        after['userCharacterSkillTreeList'][0]['connectedSkillTreeNodeGroupIds']=['S-001']
+        after['userCharacterSkillTreeList'][0]['connectedSkillTreeNodeCardIds']=[B]
+        self.assertTrue(verify_connector(c,m,d,after)[0])
 
     def test_card_alias_resolves_to_owned_master_id(self):
         m, p, d = case()
@@ -214,6 +220,78 @@ class ConnectTests(unittest.TestCase):
     def test_already_matching_card_no_request(self):
         m,p,d=case()
         self.assertEqual(connector_plan(p,assign(d),m,'us'),[])
+
+
+class ActiveBatchTests(unittest.TestCase):
+    def case(self, *, locked=False):
+        m,p,d=case(locked=locked)
+        p['characters'][CID]['connectCards']['S-001']=A
+        return m,p,d
+
+    def run_batch(self,m,p,d,*,cancelled=lambda:False,fail_at=None):
+        approved=active_connector_batch_plan(connector_plan(p,d,m,'us'))
+        state=copy.deepcopy(d)
+        sent=[]
+        def read():
+            return copy.deepcopy(state)
+        def modify(change):
+            sent.append(change)
+            if fail_at==len(sent):
+                raise RuntimeError('HTTP 200, gRPC 3')
+            board=state['userCharacterSkillTreeList'][0]
+            cards=dict(zip(board['connectedSkillTreeNodeGroupIds'],board['connectedSkillTreeNodeCardIds']))
+            cards[change.socket]=change.after
+            board['connectedSkillTreeNodeGroupIds']=list(cards)
+            board['connectedSkillTreeNodeCardIds']=list(cards.values())
+        result=apply_active_connectors(p,d,m,'us','test',approved,read,modify,
+                                       lambda:cancelled() or False)
+        return result,sent,state
+
+    def test_all_active_sockets_verified_sequentially(self):
+        m,p,d=self.case()
+        cards=[A,B]+[c for c in m.data['cards'] if c not in (A,B)][:2]
+        p['characters'][CID]['connectCards']=dict(zip(('S-001','S-002','S-003','S-004'),cards))
+        d['userCardList']=[{'cardId':c} for c in cards]
+        d['userCharacterSkillTreeList'][0]['releasedSkillTreeNodeGroupIds']=['S-001','S-002','S-003','S-004']
+        result,sent,state=self.run_batch(m,p,d)
+        self.assertEqual(result.status,'verified',result.reason)
+        self.assertEqual(result.applied,4)
+        self.assertEqual([c.socket for c in sent],['S-001','S-002','S-003','S-004'])
+        self.assertEqual(connector_plan(p,state,m,'us'),[])
+
+    def test_bulk_excludes_locked_and_duplicate_targets(self):
+        m,p,d=self.case(locked=True)
+        changes=connector_plan(p,d,m,'us')
+        self.assertEqual([c.socket for c in active_connector_batch_plan(changes)],['S-001'])
+        result,sent,state=self.run_batch(m,p,d)
+        self.assertEqual(result.applied,1)
+        self.assertEqual([c.socket for c in sent],['S-001'])
+        self.assertTrue(connector_plan(p,state,m,'us')[0].locked)
+        m,p,d=self.case()
+        p['characters'][CID]['connectCards']['S-001']=B
+        self.assertEqual(active_connector_batch_plan(connector_plan(p,d,m,'us')),())
+
+    def test_reject_locked_batch_before_write(self):
+        m,p,d=self.case(locked=True)
+        modify=Mock()
+        with self.assertRaisesRegex(ValueError,'Invalid active connector batch'):
+            apply_active_connectors(p,d,m,'us','test',connector_plan(p,d,m,'us'),lambda:d,modify)
+        modify.assert_not_called()
+
+    def test_batch_stops_on_rejection_no_retry(self):
+        m,p,d=self.case()
+        result,sent,_=self.run_batch(m,p,d,fail_at=2)
+        self.assertEqual(result.status,'rejected')
+        self.assertEqual(result.applied,1)
+        self.assertEqual(len(sent),2)
+
+    def test_cancel_between_writes(self):
+        m,p,d=self.case()
+        cancelled=Mock(side_effect=[False,True])
+        result,sent,_=self.run_batch(m,p,d,cancelled=cancelled)
+        self.assertEqual(result.status,'cancelled')
+        self.assertEqual(result.applied,1)
+        self.assertEqual(len(sent),1)
 
 
 if __name__ == '__main__':

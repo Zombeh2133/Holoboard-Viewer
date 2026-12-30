@@ -5,7 +5,8 @@ import tkinter as tk
 from tkinter import ttk,filedialog,messagebox
 from board_import import load_profiles,plan,live_state,confirm_single,rpc_request,verify_change,RPC_METHODS
 from board_metadata import Metadata,COLORS
-from board_connectors import CONNECT_METHOD, connector_plan, connector_rpc_request, apply_connector_once
+from board_connectors import (CONNECT_METHOD, connector_plan, connector_rpc_request, apply_connector_once,
+                              active_connector_batch_plan, apply_active_connectors)
 from board_batch import apply_nodes,node_changes,reset_plan,reset_all_nodes,manual_actions,green_cube_budget,GREEN_CUBE_ID
 from app_update import VERSION,check as check_app_update,install as install_app_update
 from board_checks import decode_balances,checked_plan,preflight,costs,level_for
@@ -116,7 +117,7 @@ class App:
         self.build_connector_tab(self.connector_tab)
         self.build_materials(materials_tab)
         self.build_log(self.log_tab)
-        ttk.Label(root,text='Node batches do not equip cards. Use Connectors for one experimental confirmed card placement. Every write is verified.',padding=8).pack(fill='x')
+        ttk.Label(root,text='Node batches do not equip cards. Use Connectors for S-001–S-004 placements; locked socket activation is experimental. Every write is verified.',padding=8).pack(fill='x')
         root.after(100,self.poll)
         root.after(250,self.refresh_metadata)
         if getattr(sys,'frozen',False):root.after(700,self.startup_update_check)
@@ -128,6 +129,9 @@ class App:
         self.apply_connector_button=ttk.Button(toolbar,text='Apply selected connector',
             command=self.write_connector,state='disabled')
         self.apply_connector_button.pack(side='right',padx=4)
+        self.apply_connectors_button=ttk.Button(toolbar,text='Apply all active connectors',
+            command=self.write_active_connectors,state='disabled')
+        self.apply_connectors_button.pack(side='right',padx=4)
         frame=ttk.Frame(parent,padding=(10,0,10,10));frame.pack(fill='both',expand=True)
         frame.columnconfigure(0,weight=1);frame.rowconfigure(0,weight=1)
         columns=('character','socket','state','current','requested','status')
@@ -142,10 +146,10 @@ class App:
         self.connector_table.configure(yscrollcommand=sy.set,xscrollcommand=sx.set)
         self.connector_table.bind('<<TreeviewSelect>>',lambda _:self.buttons())
         ttk.Label(parent,padding=(12,0,12,8),wraplength=1050,
-            text='Only explicit JSON card assignments are listed. Select an eligible non-root socket. '
-                 'Locked sockets are experimental: ConnectNode may activate the socket and equip the card, '
-                 'or the game may reject it. Root changes, card relocation/removal and bulk placements remain manual. '
-                 'Unlock any missing connecting path first.').pack(anchor='w')
+            text='All sockets S-001–S-004 are supported for explicit JSON card assignments. '
+                 'Apply all active connectors sends only eligible active placements, one verified RPC at a time. '
+                 'Use Apply selected connector to test a locked socket with a connected path. '
+                 'Card relocation/removal remains manual; the game may reject a placement.').pack(anchor='w')
     def selected_connector(self):
         sel=self.connector_table.selection()
         if not sel:return None
@@ -166,7 +170,8 @@ class App:
                 self.meta.card_name(c.after),
                 c.issue or ('Ready — locked socket experiment' if c.locked else 'Ready — server checks apply')))
         ready=sum(c.ready for c in self.connector_rows)
-        self.connector_status.set(f'{len(self.connector_rows)} requested placement(s) · {ready} eligible')
+        bulk=len(active_connector_batch_plan(self.connector_rows))
+        self.connector_status.set(f'{len(self.connector_rows)} requested · {ready} eligible · {bulk} active for bulk')
         first=next((i for i,c in enumerate(self.connector_rows) if c.ready),None)
         if first is not None:
             self.connector_table.selection_set(str(first));self.connector_table.focus(str(first))
@@ -200,6 +205,34 @@ class App:
             def op(read,modify):
                 return apply_connector_once(profile,snapshot,meta,region,uid,change,read,modify)
             return ('connector',profile,region,with_account(region,op,connector_only=True))
+        self.task(job)
+    def write_active_connectors(self):
+        if self.busy or self.validated is None or self.snapshot is None:return
+        approved=active_connector_batch_plan(self.connector_rows)
+        if not approved:return
+        profile,region,uid=self.validated
+        snapshot,meta=self.snapshot,self.meta
+        skipped=len(self.connector_rows)-len(approved)
+        preview=[f'{meta.name(c.character)} / {c.socket}: {meta.card_name(c.after)}' for c in approved[:12]]
+        if len(approved)>12:preview.append(f'… and {len(approved)-12} additional eligible active placements')
+        if not messagebox.askyesno('Confirm all active connector placements',
+            f'Account {uid} ({region.upper()})\n'
+            f'Apply {len(approved)} eligible active connector assignments from this JSON?\n\n'
+            +'\n'.join(preview)+
+            f'\n\n{skipped} other placements remain unapproved (locked, blocked or duplicate card targets). '
+            'No locked sockets will be purchased by this batch. Root S-001 is treated as active; only card assignments change. '
+            'Each ConnectNode RPC is verified before continuing. Stop batch can cancel between writes. '
+            'No automatic retries or rollback. Close the game first. Unofficial access may violate game rules.'):
+            return
+        for c in approved:
+            self.note(f'Approved connector: {meta.name(c.character)} / {c.socket} → {c.after}')
+        self.validated=None;self.cancel_batch.clear();self.batch_running=True
+        self.status.set('Rechecking account before active connector placements…')
+        def job():
+            def op(read,modify):
+                return apply_active_connectors(profile,snapshot,meta,region,uid,approved,read,modify,
+                    self.cancel_batch.is_set,lambda msg:self.q.put(('progress',msg)))
+            return ('connector-batch',profile,region,with_account(region,op,connector_only=True))
         self.task(job)
     def build_manual_tab(self,parent):
         controls=ttk.Frame(parent,padding=(12,8));controls.pack(fill='x')
@@ -438,6 +471,8 @@ class App:
         connector=self.selected_connector()
         connector_ok=not self.busy and self.validated is not None and connector is not None and connector.ready
         self.apply_connector_button.configure(state='normal' if connector_ok else 'disabled')
+        bulk_ok=not self.busy and self.validated is not None and bool(active_connector_batch_plan(self.connector_rows))
+        self.apply_connectors_button.configure(state='normal' if bulk_ok else 'disabled')
         all_ok=(not self.busy and self.validated is not None and (
             any(c.ready for c in node_changes(self.changes)) or
             ((self.bridge_mode.get() or self.auto_routes.get())
@@ -581,7 +616,7 @@ class App:
     def on_close(self):
         if self.batch_running:
             self.stop_batch()
-            messagebox.showinfo('Batch stopping','The current node operation must finish before closing.')
+            messagebox.showinfo('Batch stopping','The current game operation must finish before closing.')
             return
         if self.busy:
             messagebox.showinfo('Operation running','Close the application after the current operation finishes.')
@@ -589,7 +624,7 @@ class App:
         self.root.destroy()
     def stop_batch(self):
         self.cancel_batch.set()
-        self.status.set('Stopping after the current RPC batch…')
+        self.status.set('Stopping after the current verified RPC…')
         self.buttons()
     def reset_boards(self):
         if self.busy or not self.validated or self.snapshot is None:return
@@ -793,6 +828,19 @@ class App:
                         self.status.set(result.reason)
                         self.tabs.select(self.log_tab)
                         messagebox.showwarning('Connector test stopped',result.reason)
+                elif v[0]=='connector-batch':
+                    _,p,r,result=v
+                    summary=f'{result.applied}/{result.total} active connector placements verified. '+result.reason
+                    self.note(summary)
+                    if result.status in ('verified','cancelled'):
+                        self.show(p,r,result.data)
+                        self.tabs.select(self.connector_tab)
+                        messagebox.showinfo('Connector batch result',summary)
+                    else:
+                        self.invalidate()
+                        self.status.set(summary)
+                        self.tabs.select(self.log_tab)
+                        messagebox.showwarning('Connector batch stopped',summary)
                 elif v[0]=='batch':
                     _,p,r,result=v
                     if result.uncertain:
@@ -863,6 +911,7 @@ def gui_smoke_test():
         assert len(app.tabs.tabs())==5
         assert app.tabs.tab(app.connector_tab,'text')=='Connectors (experimental)'
         assert app.apply_connector_button.instate(('disabled',)), 'Connector button must initially be disabled'
+        assert app.apply_connectors_button.instate(('disabled',)), 'Bulk connector button must initially be disabled'
         cid='chr-00001';card='card-00030-5-uniq-0125-00'
         app.compare_profile={'name':'smoke','characters':{
             cid:{'selectedNodeIds':['S-004'],'connectCards':{'S-004':card}}}}
@@ -876,9 +925,11 @@ def gui_smoke_test():
         assert len(app.connector_table.get_children())==1
         assert app.selected_connector().after==card
         assert app.apply_connector_button.instate(('!disabled',)), 'Eligible connector must enable the button'
+        assert app.apply_connectors_button.instate(('!disabled',)), 'Eligible active connector must enable bulk button'
         app.validated=None;app.snapshot=None;app.compare_profile=None
         app.render_connectors();app.buttons()
         assert app.apply_connector_button.instate(('disabled',)), 'Invalidated comparison must disable the connector button'
+        assert app.apply_connectors_button.instate(('disabled',)), 'Invalidated comparison must disable bulk connector button'
         assert app.tabs.tab(app.log_tab,'text')=='Activity log'
         assert app.tabs.tab(app.manual_tab,'text')=='Manual actions'
         from board_batch import ManualNode
