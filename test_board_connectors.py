@@ -8,7 +8,7 @@ from board_connectors import (
     CONNECT_METHOD, apply_connector_once, connector_plan, connector_rpc_request,
     verify_connector, active_connector_batch_plan, apply_active_connectors,
     PURCHASE_METHOD, socket_purchase_rpc_request, apply_socket_purchase, verify_socket_purchase,
-    connector_transfer_plan, apply_connector_transfers, TransferPlan, TransferStep,
+    connector_transfer_plan, apply_connector_transfers, TransferPlan, TransferStep, connector_eligible_card,
 )
 from board_import import CARD_ALIASES, RPC_METHODS, rpc_request
 from board_metadata import Metadata
@@ -211,6 +211,20 @@ class ConnectTests(unittest.TestCase):
         })
         self.assertIn('already connected',connector_plan(p,d,m,'us')[0].issue)
 
+    def test_three_star_card_without_connect_effect_is_blocked(self):
+        m,p,d=case()
+        normal='card-00001-3-nrml-0000-00'
+        self.assertFalse(connector_eligible_card(m,normal))
+        d['userCardList'].append({'cardId':normal})
+        p['characters'][CID]['connectCards'][SOCKET]=normal
+        c=connector_plan(p,d,m,'us')[0]
+        self.assertFalse(c.ready)
+        self.assertIn('no connector effect',c.issue)
+        sent=Mock()
+        with self.assertRaises(ValueError):
+            apply_connector_once(p,d,m,'us','test',c,lambda:d,sent)
+        sent.assert_not_called()
+
     def test_locked_preflight_level_points_and_path(self):
         m,p,d=case(locked=True)
         low=copy.deepcopy(d);low['userProfile']['exp']=0
@@ -333,7 +347,7 @@ class ActiveBatchTests(unittest.TestCase):
 
     def test_all_active_sockets_verified_sequentially(self):
         m,p,d=self.case()
-        cards=[A,B]+[c for c in m.data['cards'] if c not in (A,B)][:2]
+        cards=[A,B]+[c for c in m.data['cards'] if c not in (A,B) and connector_eligible_card(m,c)][:2]
         p['characters'][CID]['connectCards']=dict(zip(('S-001','S-002','S-003','S-004'),cards))
         d['userCardList']=[{'cardId':c} for c in cards]
         d['userCharacterSkillTreeList'][0]['releasedSkillTreeNodeGroupIds']=['S-001','S-002','S-003','S-004']
@@ -384,7 +398,7 @@ class ActiveBatchTests(unittest.TestCase):
 
     def test_batch_prefers_freeing_card_before_reusing_it(self):
         m,p,d=self.case()
-        third=next(c for c in m.data['cards'] if c not in (A,B))
+        third=next(c for c in m.data['cards'] if c not in (A,B) and connector_eligible_card(m,c))
         p['characters'][CID]['connectCards']={'S-001':B,SOCKET:third}
         d['userCardList'].append({'cardId':third})
         board=d['userCharacterSkillTreeList'][0]
@@ -431,7 +445,7 @@ class TransferTests(unittest.TestCase):
             'connectedSkillTreeNodeGroupIds':['S-001'],
             'connectedSkillTreeNodeCardIds':[B],
         })
-        extra=next(c for c in m.data['cards'] if c not in (A,B))
+        extra=next(c for c in m.data['cards'] if c not in (A,B) and connector_eligible_card(m,c))
         if spare:d['userCardList'].append({'cardId':extra})
         return m,p,d,extra
 
@@ -480,7 +494,26 @@ class TransferTests(unittest.TestCase):
         plan=connector_transfer_plan(p,d,m,'us')
         self.assertEqual(plan.steps,())
         self.assertEqual(len(plan.blocked),2)
-        self.assertTrue(all('spare' in reason for _,reason in plan.blocked))
+        self.assertTrue(all('connector effect' in reason for _,reason in plan.blocked))
+
+    def test_transfer_spare_skips_ineligible_three_star(self):
+        m,p,d,spare=self.setup_cycle()
+        normal='card-00001-3-nrml-0000-00'
+        d['userCardList'].append({'cardId':normal})
+        self.assertFalse(connector_eligible_card(m,normal))
+        self.assertTrue(connector_eligible_card(m,spare))
+        plan=connector_transfer_plan(p,d,m,'us')
+        self.assertEqual(plan.steps[0].change.after,spare)
+        result,sent,state=self.simulate(m,p,d)
+        self.assertEqual(result.status,'verified',result.reason)
+        self.assertNotIn(normal,[c.after for c in sent])
+
+    def test_only_three_star_spare_means_cycle_is_blocked(self):
+        m,p,d,_=self.setup_cycle(spare=False)
+        d['userCardList'].append({'cardId':'card-00001-3-nrml-0000-00'})
+        plan=connector_transfer_plan(p,d,m,'us')
+        self.assertEqual(plan.steps,())
+        self.assertEqual(len(plan.blocked),2)
 
     def test_chain_frees_card_first_without_temporary_assignment(self):
         m,p,d,spare=self.setup_cycle()

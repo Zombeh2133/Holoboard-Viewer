@@ -8,7 +8,7 @@ from board_metadata import Metadata,COLORS
 from board_connectors import (CONNECT_METHOD, PURCHASE_METHOD, connector_plan, connector_rpc_request,
                               apply_connector_once, socket_purchase_rpc_request, apply_socket_purchase,
                               active_connector_batch_plan, apply_active_connectors,
-                              connector_transfer_plan, apply_connector_transfers)
+                              connector_transfer_plan, apply_connector_transfers, connector_eligible_card)
 from board_batch import apply_nodes,node_changes,reset_plan,reset_all_nodes,manual_actions,green_cube_budget,GREEN_CUBE_ID
 from app_update import VERSION,check as check_app_update,install as install_app_update
 from board_checks import decode_balances,checked_plan,preflight,costs,level_for
@@ -1014,7 +1014,8 @@ def gui_smoke_test():
         app.compare_profile['characters'][other]['connectCards']['S-001']=oldcard
         app.snapshot['userCharacterSkillTreeList'][1]['connectedSkillTreeNodeGroupIds']=['S-001']
         app.snapshot['userCharacterSkillTreeList'][1]['connectedSkillTreeNodeCardIds']=[card]
-        spare=next(c for c in app.meta.data['cards'] if c not in (card,oldcard))
+        spare=next(c for c in app.meta.data['cards'] if c not in (card,oldcard) and connector_eligible_card(app.meta,c))
+        app.snapshot['userCardList'].append({'cardId':'card-00001-3-nrml-0000-00'})
         app.snapshot['userCardList'].append({'cardId':spare})
         app.render_connectors();app.buttons()
         assert app.transfer_plan.total==2 and len(app.transfer_plan.steps)==3

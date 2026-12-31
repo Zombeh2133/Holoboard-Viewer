@@ -31,6 +31,13 @@ class ConnectorResult:
     data: dict | None = None
 
 
+def connector_eligible_card(meta, card):
+    """The master Card row must explicitly define a skill-tree connect effect."""
+    row = meta.data.get('cards', {}).get(card)
+    # metadata_refresh stores bool(skillTreeConnectEffectId) in slot 2.
+    return isinstance(row, (list, tuple)) and len(row) >= 3 and row[2] is True
+
+
 def connector_plan(profile, data, meta, region):
     """Only explicit card placements from the imported JSON; never infer a card."""
     _, owned, boards = live_state(data)
@@ -57,6 +64,8 @@ def connector_plan(profile, data, meta, region):
                 issue = 'Unknown card in current metadata'
             elif target not in owned:
                 issue = 'Requested card is not owned'
+            elif not connector_eligible_card(meta, target):
+                issue = 'Requested card has no connector effect in current metadata'
             elif not all(isinstance(data.get(k), dict) for k in ('materials', 'boardPoints')):
                 issue = 'Live material or board-point balances unavailable'
             else:
@@ -368,7 +377,7 @@ def connector_transfer_plan(profile, data, meta, region):
             del pending[k]
 
     spare_cards = sorted(c for c in owned - set(equipped.values()) - set(requested.values())
-                         if CARD.fullmatch(c) and c in meta.data.get('cards', {}))
+                         if CARD.fullmatch(c) and connector_eligible_card(meta,c))
     steps = []
     temporary = set()
     # Keep a checkpoint where all temporary placements have been restored.
@@ -397,7 +406,7 @@ def connector_transfer_plan(profile, data, meta, region):
             # Never authorize a temporary placement with no planned final
             # restoration. Retain only the last completed independent sequence.
             steps = steps[:safe_count]
-            blocked.extend((c, 'Transfer cycle needs an unused owned spare card or manual resolution')
+            blocked.extend((c, 'Transfer cycle needs an unused owned card with a connector effect or manual resolution')
                            for c in safe_pending.values())
             break
         c = pending[key]
