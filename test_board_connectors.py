@@ -8,6 +8,7 @@ from board_connectors import (
     CONNECT_METHOD, apply_connector_once, connector_plan, connector_rpc_request,
     verify_connector, active_connector_batch_plan, apply_active_connectors,
     PURCHASE_METHOD, socket_purchase_rpc_request, apply_socket_purchase, verify_socket_purchase,
+    connector_transfer_plan, apply_connector_transfers, TransferPlan, TransferStep,
 )
 from board_import import CARD_ALIASES, RPC_METHODS, rpc_request
 from board_metadata import Metadata
@@ -418,6 +419,131 @@ class ActiveBatchTests(unittest.TestCase):
         self.assertEqual(result.status,'cancelled')
         self.assertEqual(result.applied,1)
         self.assertEqual(len(sent),1)
+
+
+class TransferTests(unittest.TestCase):
+    def setup_cycle(self, spare=True):
+        m,p,d=case(occupied=True)
+        other='chr-00002'
+        p['characters'][other]={'selectedNodeIds':[], 'connectCards':{'S-001':A}}
+        d['userCharacterSkillTreeList'].append({
+            'characterId':other,'releasedSkillTreeNodeGroupIds':['S-001'],
+            'connectedSkillTreeNodeGroupIds':['S-001'],
+            'connectedSkillTreeNodeCardIds':[B],
+        })
+        extra=next(c for c in m.data['cards'] if c not in (A,B))
+        if spare:d['userCardList'].append({'cardId':extra})
+        return m,p,d,extra
+
+    def simulate(self,m,p,d,*,fail_at=None,collateral_at=None,cancelled=lambda:False,approved=None):
+        approved=approved if approved is not None else connector_transfer_plan(p,d,m,'us')
+        state=copy.deepcopy(d)
+        sent=[]
+        def read():
+            return copy.deepcopy(state)
+        def modify(c):
+            sent.append(c)
+            if fail_at==len(sent):
+                raise RuntimeError('HTTP 200, gRPC 3')
+            # Model the observed game rejection of an already equipped card.
+            if any(c.after in b['connectedSkillTreeNodeCardIds'] for b in state['userCharacterSkillTreeList']):
+                raise RuntimeError('HTTP 200, gRPC 3')
+            b=next(b for b in state['userCharacterSkillTreeList'] if b['characterId']==c.character)
+            cards=dict(zip(b['connectedSkillTreeNodeGroupIds'],b['connectedSkillTreeNodeCardIds']))
+            cards[c.socket]=c.after
+            b['connectedSkillTreeNodeGroupIds']=list(cards)
+            b['connectedSkillTreeNodeCardIds']=list(cards.values())
+            if collateral_at==len(sent):
+                state['boardPoints']['skill_tree_point-'+CID]-=1
+        result=apply_connector_transfers(p,d,m,'us','test',approved,read,modify,cancelled)
+        return result,sent,state
+
+    def test_cycle_uses_one_spare_then_restores_final_assignments(self):
+        m,p,d,spare=self.setup_cycle()
+        plan=connector_transfer_plan(p,d,m,'us')
+        self.assertEqual(plan.total,2)
+        self.assertEqual(len(plan.steps),3)
+        self.assertEqual(plan.blocked,())
+        self.assertTrue(plan.steps[0].temporary)
+        self.assertEqual(plan.steps[0].change.after,spare)
+        result,sent,state=self.simulate(m,p,d)
+        self.assertEqual(result.status,'verified',result.reason)
+        self.assertEqual(result.applied,2)
+        self.assertEqual(len(sent),3)
+        self.assertEqual(connector_plan(p,state,m,'us'),[])
+        self.assertEqual(d['materials'],state['materials'])
+        self.assertEqual(d['boardPoints'],state['boardPoints'])
+        self.assertFalse(any(spare in b['connectedSkillTreeNodeCardIds'] for b in state['userCharacterSkillTreeList']))
+
+    def test_no_spare_does_not_authorize_partial_cycle(self):
+        m,p,d,_=self.setup_cycle(spare=False)
+        plan=connector_transfer_plan(p,d,m,'us')
+        self.assertEqual(plan.steps,())
+        self.assertEqual(len(plan.blocked),2)
+        self.assertTrue(all('spare' in reason for _,reason in plan.blocked))
+
+    def test_chain_frees_card_first_without_temporary_assignment(self):
+        m,p,d,spare=self.setup_cycle()
+        p['characters']['chr-00002']['connectCards']['S-001']=spare
+        plan=connector_transfer_plan(p,d,m,'us')
+        self.assertEqual(len(plan.steps),2)
+        self.assertTrue(all(not step.temporary for step in plan.steps))
+        self.assertEqual(plan.steps[0].change.character,'chr-00002')
+        result,sent,state=self.simulate(m,p,d)
+        self.assertEqual(result.status,'verified',result.reason)
+        self.assertEqual(connector_plan(p,state,m,'us'),[])
+
+    def test_outside_requested_socket_is_never_detached(self):
+        m,p,d,_=self.setup_cycle()
+        del p['characters']['chr-00002']
+        plan=connector_transfer_plan(p,d,m,'us')
+        self.assertEqual(plan.steps,())
+        self.assertIn('outside',plan.blocked[0][1])
+
+    def test_duplicate_final_target_never_overwrites_other_requested_socket(self):
+        m,p,d,_=self.setup_cycle()
+        p['characters']['chr-00002']['connectCards']['S-001']=B
+        plan=connector_transfer_plan(p,d,m,'us')
+        self.assertEqual(plan.steps,())
+        self.assertIn('Duplicate target',plan.blocked[0][1])
+
+    def test_locked_socket_excluded_from_transfer_plan(self):
+        m,p,d=case(locked=True)
+        plan=connector_transfer_plan(p,d,m,'us')
+        self.assertEqual(plan.steps,())
+        self.assertEqual(len(plan.blocked),1)
+
+    def test_rejection_after_spare_stops_and_identifies_temporary_card(self):
+        m,p,d,spare=self.setup_cycle()
+        result,sent,state=self.simulate(m,p,d,fail_at=2)
+        self.assertEqual(result.status,'rejected',result.reason)
+        self.assertEqual(len(sent),2)
+        self.assertIn('Temporary card may remain equipped',result.reason)
+        self.assertIn(spare,result.reason)
+        self.assertIn(spare,state['userCharacterSkillTreeList'][0]['connectedSkillTreeNodeCardIds'])
+
+    def test_cancel_after_spare_stops_without_extra_write(self):
+        m,p,d,spare=self.setup_cycle()
+        result,sent,state=self.simulate(m,p,d,cancelled=Mock(side_effect=[False,True]))
+        self.assertEqual(result.status,'partial')
+        self.assertEqual(len(sent),1)
+        self.assertIn(spare,result.reason)
+
+    def test_unexpected_change_stops_immediately(self):
+        m,p,d,spare=self.setup_cycle()
+        result,sent,state=self.simulate(m,p,d,collateral_at=1)
+        self.assertEqual(result.status,'uncertain')
+        self.assertEqual(len(sent),1)
+        self.assertIn(spare,result.reason)
+
+    def test_tampered_plan_rejected_before_write(self):
+        m,p,d,spare=self.setup_cycle()
+        plan=connector_transfer_plan(p,d,m,'us')
+        modify=Mock()
+        incomplete=TransferPlan(plan.steps[:1],plan.blocked)
+        with self.assertRaisesRegex(ValueError,'Invalid transfer plan'):
+            apply_connector_transfers(p,d,m,'us','test',incomplete,lambda:d,modify)
+        modify.assert_not_called()
 
 
 if __name__ == '__main__':

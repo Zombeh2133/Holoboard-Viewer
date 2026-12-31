@@ -7,7 +7,8 @@ from board_import import load_profiles,plan,live_state,confirm_single,rpc_reques
 from board_metadata import Metadata,COLORS
 from board_connectors import (CONNECT_METHOD, PURCHASE_METHOD, connector_plan, connector_rpc_request,
                               apply_connector_once, socket_purchase_rpc_request, apply_socket_purchase,
-                              active_connector_batch_plan, apply_active_connectors)
+                              active_connector_batch_plan, apply_active_connectors,
+                              connector_transfer_plan, apply_connector_transfers)
 from board_batch import apply_nodes,node_changes,reset_plan,reset_all_nodes,manual_actions,green_cube_budget,GREEN_CUBE_ID
 from app_update import VERSION,check as check_app_update,install as install_app_update
 from board_checks import decode_balances,checked_plan,preflight,costs,level_for
@@ -139,6 +140,7 @@ class App:
         self.purchase_socket_button=ttk.Button(toolbar,text='Purchase selected socket (test)',
             command=self.purchase_socket,state='disabled')
         self.purchase_socket_button.pack(side='right',padx=4)
+        self.transfer_plan=None
         frame=ttk.Frame(parent,padding=(10,0,10,10));frame.pack(fill='both',expand=True)
         frame.columnconfigure(0,weight=1);frame.rowconfigure(0,weight=1)
         columns=('character','socket','state','current','requested','status')
@@ -154,21 +156,22 @@ class App:
         self.connector_table.bind('<<TreeviewSelect>>',lambda _:self.buttons())
         ttk.Label(parent,padding=(12,0,12,8),wraplength=1050,
             text='All sockets S-001–S-004 are supported for explicit JSON card assignments. '
-                 'Apply all active connectors fills or replaces eligible active sockets, one verified RPC at a time. '
+                 'Apply all active connectors automatically orders replacements, one verified RPC at a time. '
                  'Locked sockets: use Purchase selected socket (test) first. If verified, apply the card separately. '
-                 'Only requested sockets may change. The game may reject card reuse; unrelated card moves stop the batch.').pack(anchor='w')
+                 'If cards form a cycle, Apply all can use a reviewed temporary unused owned card. Only requested sockets may change.').pack(anchor='w')
     def selected_connector(self):
         sel=self.connector_table.selection()
         if not sel:return None
         i=int(sel[0])
         return self.connector_rows[i] if 0<=i<len(self.connector_rows) else None
     def render_connectors(self):
-        self.connector_rows=[]
+        self.connector_rows=[];self.transfer_plan=None
         self.connector_table.delete(*self.connector_table.get_children())
         if self.snapshot is None or self.compare_profile is None:
             self.connector_status.set('Compare with game to read connector assignments.')
             return
         self.connector_rows=connector_plan(self.compare_profile,self.snapshot,self.meta,self.region.get())
+        self.transfer_plan=connector_transfer_plan(self.compare_profile,self.snapshot,self.meta,self.region.get())
         for i,c in enumerate(self.connector_rows):
             self.connector_table.insert('', 'end',iid=str(i),values=(
                 self.meta.name(c.character),c.socket,
@@ -176,9 +179,7 @@ class App:
                 self.meta.card_name(c.before) if c.before else 'Empty',
                 self.meta.card_name(c.after),
                 c.issue or ('Ready — purchase test only' if c.locked else ('Ready — replace current card' if c.before else 'Ready — equip card'))))
-        ready=sum(c.ready for c in self.connector_rows)
-        batch=active_connector_batch_plan(self.connector_rows)
-        self.connector_status.set(f'{len(self.connector_rows)} requested · {ready} eligible · {len(batch)} active ({sum(bool(c.before) for c in batch)} replacements)')
+        self.connector_status.set(f'{len(self.connector_rows)} requested · {self.transfer_plan.total} planned · {len(self.transfer_plan.blocked)} blocked')
         first=next((i for i,c in enumerate(self.connector_rows) if c.ready),None)
         if first is not None:
             self.connector_table.selection_set(str(first));self.connector_table.focus(str(first))
@@ -238,32 +239,39 @@ class App:
             return ('socket-purchase',profile,region,change,with_account(region,op,socket_purchase_only=True))
         self.task(job)
     def write_active_connectors(self):
-        if self.busy or self.validated is None or self.snapshot is None:return
-        approved=active_connector_batch_plan(self.connector_rows)
-        if not approved:return
+        if self.busy or self.validated is None or self.snapshot is None or self.transfer_plan is None:return
+        approved=self.transfer_plan
         profile,region,uid=self.validated
         snapshot,meta=self.snapshot,self.meta
-        skipped=len(self.connector_rows)-len(approved)
-        replacements=sum(bool(c.before) for c in approved)
-        preview=[f"{meta.name(c.character)} / {c.socket}: {meta.card_name(c.before) if c.before else 'Empty'} → {meta.card_name(c.after)}" for c in approved[:12]]
-        if len(approved)>12:preview.append(f'… and {len(approved)-12} additional eligible active placements')
+        for c,reason in approved.blocked:
+            self.note(f'Transfer blocked: {meta.name(c.character)} / {c.socket}: {reason}')
+        if not approved.steps:
+            self.tabs.select(self.log_tab)
+            messagebox.showinfo('No eligible transfers','No complete transfer sequence can be planned. See Activity log for blocked assignments.')
+            return
+        temporary=[step.change for step in approved.steps if step.temporary]
+        # Record the exact entire plan before confirmation, including the spare
+        # card and its final replacement; only reviewed sockets may change.
+        for step in approved.steps:
+            c=step.change
+            self.note(f"Transfer plan ({'temporary' if step.temporary else 'final'}): {meta.name(c.character)} / {c.socket}: {c.before or 'empty'} → {c.after}")
+        self.tabs.select(self.log_tab)
+        preview=[f"{meta.name(c.character)} / {c.socket}: {meta.card_name(c.before) if c.before else 'Empty'} → {meta.card_name(c.after)} ({c.after})" for c in temporary]
         if not messagebox.askyesno('Confirm all active connector placements',
             f'Account {uid} ({region.upper()})\n'
-            f'Apply {len(approved)} eligible active connector assignments ({replacements} replacements) from this JSON?\n\n'
-            +'\n'.join(preview)+
-            f'\n\n{skipped} other placements remain unapproved (locked or blocked). '
-            'No locked sockets will be purchased by this batch. Root S-001 is treated as active; only card assignments change. '
-            'Existing cards in approved sockets will be replaced. Repeated target cards are allowed for server validation. '
-            'Each ConnectNode RPC is verified. A definite rejection with unchanged state is skipped; uncertain or unrelated changes stop the batch. Stop batch can cancel between writes. '
-            'No automatic retries or rollback. Close the game first. Unofficial access may violate game rules.'):
+            f'{approved.total} final assignments, {len(temporary)} temporary placements, '
+            f'{len(approved.blocked)} blocked.\n\n'
+            'Temporary card placements (then replaced by the intended cards):\n'
+            +('\n'.join(preview) if preview else 'None')+
+            '\n\nOnly requested active sockets change; no resets or purchases. Each step is verified. '
+            'If stopped or rejected, a temporary card may remain. See Activity log and Compare again. '
+            'No automatic retry or rollback. Close the game first. Unofficial access may violate game rules.'):
             return
-        for c in approved:
-            self.note(f"Approved connector: {meta.name(c.character)} / {c.socket}: {c.before or 'empty'} → {c.after}")
         self.validated=None;self.cancel_batch.clear();self.batch_running=True
-        self.status.set('Rechecking account before active connector placements…')
+        self.status.set('Rechecking account before approved transfer sequence…')
         def job():
             def op(read,modify):
-                return apply_active_connectors(profile,snapshot,meta,region,uid,approved,read,modify,
+                return apply_connector_transfers(profile,snapshot,meta,region,uid,approved,read,modify,
                     self.cancel_batch.is_set,lambda msg:self.q.put(('progress',msg)))
             return ('connector-batch',profile,region,with_account(region,op,connector_only=True))
         self.task(job)
@@ -995,14 +1003,27 @@ def gui_smoke_test():
         assert app.selected_connector().before==oldcard
         assert len(active_connector_batch_plan(app.connector_rows))==2
         assert app.apply_connectors_button.instate(('!disabled',)), 'Occupied and repeated-target sockets enable batch'
-        # Invoke the actual bulk button while intercepting confirmation and the
-        # background task. No live account or RPC access during the smoke test.
+        # Duplicate final targets cannot both be satisfied by exclusive transfers.
         from unittest.mock import patch
+        assert app.transfer_plan.total==0 and len(app.transfer_plan.blocked)==2
+        with patch.object(messagebox,'showinfo') as info, patch.object(app,'task') as task:
+            app.apply_connectors_button.invoke()
+            info.assert_called_once()
+            task.assert_not_called()
+        # Both cards are occupied. A third owned, unused card breaks the cycle.
+        app.compare_profile['characters'][other]['connectCards']['S-001']=oldcard
+        app.snapshot['userCharacterSkillTreeList'][1]['connectedSkillTreeNodeGroupIds']=['S-001']
+        app.snapshot['userCharacterSkillTreeList'][1]['connectedSkillTreeNodeCardIds']=[card]
+        spare=next(c for c in app.meta.data['cards'] if c not in (card,oldcard))
+        app.snapshot['userCardList'].append({'cardId':spare})
+        app.render_connectors();app.buttons()
+        assert app.transfer_plan.total==2 and len(app.transfer_plan.steps)==3
+        assert app.apply_connectors_button.instate(('!disabled',))
         with patch.object(messagebox,'askyesno',return_value=True) as confirm, patch.object(app,'task') as task:
             app.apply_connectors_button.invoke()
             task.assert_called_once()
-            assert '2 eligible active connector assignments (1 replacements)' in confirm.call_args.args[1]
-            assert app.batch_running and app.validated is None
+            assert '2 final assignments, 1 temporary placements, 0 blocked' in confirm.call_args.args[1]
+            assert spare in confirm.call_args.args[1]
         app.batch_running=False
         app.validated=(app.compare_profile,'us','smoke')
         del app.compare_profile['characters'][other]

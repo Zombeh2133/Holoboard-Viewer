@@ -310,3 +310,155 @@ def apply_active_connectors(profile, snapshot, meta, region, expected_uid, appro
             current, done, total)
     return ConnectorBatchResult('verified', 'All approved active connector placements verified.',
                                 current, done, total)
+
+
+@dataclass(frozen=True)
+class TransferStep:
+    change: ConnectorChange
+    temporary: bool = False
+
+
+@dataclass(frozen=True)
+class TransferPlan:
+    steps: tuple = ()
+    blocked: tuple = ()
+
+    @property
+    def total(self):
+        return sum(not step.temporary for step in self.steps)
+
+
+def connector_transfer_plan(profile, data, meta, region):
+    """Plan only free-card assignments; break approved cycles with an unused owned card.
+
+    Never detach cards or alter a socket not explicitly requested in the JSON.
+    Assumes exclusive card use, consistent with observed occupied-card rejections.
+    A complete cycle must be plannable before any temporary step is authorized.
+    """
+    _, owned, boards = live_state(data)
+    equipped = {(cid, socket): card for cid, (_, cards) in boards.items()
+                for socket, card in cards.items()}
+    requested = {}
+    for cid, board in profile['characters'].items():
+        for socket, card in board.get('connectCards', {}).items():
+            requested[cid, socket] = CARD_ALIASES.get(card, card)
+
+    changes = connector_plan(profile, data, meta, region)
+    blocked = []
+    pending = {}
+    for c in changes:
+        key = (c.character, c.socket)
+        if c.locked or not c.ready:
+            blocked.append((c, c.issue or 'Locked socket; purchase manually first'))
+        elif sum(v == c.after for v in requested.values()) > 1:
+            blocked.append((c, 'Duplicate target card in JSON; exclusive transfer cannot satisfy both'))
+        else:
+            pending[key] = c
+
+    def holders(card):
+        return {k for k,v in equipped.items() if v == card}
+
+    # Prune dependency chains ending in unchanged, locked, or unspecified sockets.
+    while True:
+        bad = [(k,c) for k,c in pending.items() if holders(c.after) - set(pending)]
+        if not bad:
+            break
+        for k,c in bad:
+            blocked.append((c, 'Requested card is equipped in a socket outside the eligible transfer plan'))
+            del pending[k]
+
+    spare_cards = sorted(c for c in owned - set(equipped.values()) - set(requested.values())
+                         if CARD.fullmatch(c) and c in meta.data.get('cards', {}))
+    steps = []
+    temporary = set()
+    # Keep a checkpoint where all temporary placements have been restored.
+    safe_count = 0
+    safe_pending = dict(pending)
+    while pending:
+        ready = next((k for k,c in pending.items() if not holders(c.after)), None)
+        if ready is not None:
+            c = pending.pop(ready)
+            steps.append(TransferStep(replace(c,before=equipped.get(ready,''))))
+            equipped[ready] = c.after
+            temporary.discard(ready)
+            if not temporary:
+                safe_count = len(steps)
+                safe_pending = dict(pending)
+            continue
+
+        # All remaining targets are occupied. Break one cycle without ever
+        # touching a non-target socket or reusing an already equipped spare.
+        spare = next((card for card in spare_cards if not holders(card)), None)
+        needed = {c.after for c in pending.values()}
+        key = next((k for k in pending if k not in temporary
+                    and equipped.get(k) in needed
+                    and equipped.get(k) != pending[k].after), None)
+        if spare is None or key is None:
+            # Never authorize a temporary placement with no planned final
+            # restoration. Retain only the last completed independent sequence.
+            steps = steps[:safe_count]
+            blocked.extend((c, 'Transfer cycle needs an unused owned spare card or manual resolution')
+                           for c in safe_pending.values())
+            break
+        c = pending[key]
+        steps.append(TransferStep(replace(c,before=equipped.get(key,''),after=spare),True))
+        equipped[key] = spare
+        temporary.add(key)
+    return TransferPlan(tuple(steps),tuple(blocked))
+
+
+def apply_connector_transfers(profile, snapshot, meta, region, expected_uid, approved,
+                              read, modify, cancelled=lambda: False, progress=lambda _: None):
+    """Execute the exact reviewed plan; stop on any failure, never auto-rollback."""
+    if not approved.steps or approved != connector_transfer_plan(profile,snapshot,meta,region):
+        raise ValueError('Invalid transfer plan; compare again')
+    current = snapshot
+    done = 0
+    temporary = {}
+    final_targets = {(step.change.character,step.change.socket):step.change.after
+                     for step in approved.steps if not step.temporary}
+
+    def stopped(status, reason, data):
+        if temporary:
+            warning = '; '.join(f'{meta.name(cid)} / {socket}: temporary {card}, intended {final_targets[cid,socket]}'
+                                for (cid,socket),card in temporary.items())
+            reason += ' Temporary card may remain equipped: '+warning+'. Inspect and compare before continuing.'
+            if status == 'cancelled':
+                status = 'partial'
+        return ConnectorBatchResult(status,reason,data,done,approved.total)
+
+    for i,step in enumerate(approved.steps,1):
+        if cancelled():
+            return stopped('cancelled','Stopped between verified transfer writes.',current)
+        c = step.change
+        key = (c.character,c.socket)
+        label = f'{meta.name(c.character)} / {c.socket}'
+        # Each step is revalidated against the last verified snapshot.
+        # The narrow temporary profile authorizes only this exact planned card.
+        if any(c.after in cards.values() for _,cards in live_state(current)[2].values()):
+            return stopped('uncertain',f'{label}: requested card is no longer free. Compare again.',None)
+        one = {'characters':{c.character:{'selectedNodeIds':[], 'connectCards':{c.socket:c.after}}}}
+        progress(f'{i}/{len(approved.steps)} — {"Temporary" if step.temporary else "Final"}: '
+                 f'{label}: {c.before or "empty"} → {c.after}')
+        if step.temporary:
+            # Include an attempted temporary step in recovery notes even if the
+            # transport returns an uncertain outcome.
+            temporary[key] = c.after
+        try:
+            result = apply_connector_once(one,current,meta,region,expected_uid,c,read,modify)
+        except Exception as exc:
+            return stopped('uncertain',f'{label}: transfer validation failed ({_safe_rpc_error(exc)}). Compare again.',None)
+        progress(f'{label}: {result.reason}')
+        if result.status != 'verified':
+            if step.temporary and result.status == 'rejected':
+                temporary.pop(key,None)
+            return stopped(result.status,result.reason,result.data)
+        current = result.data
+        if not step.temporary:
+            temporary.pop(key,None)
+            done += 1
+    if temporary:
+        return stopped('uncertain','Transfer plan ended with a temporary card.',current)
+    return ConnectorBatchResult('verified',
+        f'All {done} planned assignments verified; {len(approved.blocked)} blocked assignments remain. No temporary cards remain.',
+        current,done,approved.total)
