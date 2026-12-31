@@ -235,3 +235,8 @@ No locked sockets are opened and no other sockets are detached or reset. Duplica
 ## v0.3.16 — Filter out cards without a connector effect
 
 The v0.3.15 transfer test stopped on a three-star normal card. The Global master Card rows contain a skillTreeConnectEffectId on four- and five-star cards, but not on three-star normal cards. Both the ordinary connector preflight and the temporary card selector now require the explicit connector-effect flag already stored in refreshed metadata. A cycle with no usable spare is reported without sending a request. Existing button, locked-socket protection and individually verified writes remain unchanged. No remove-all operation has been added.
+
+
+## v0.3.17 — Transfer cards from unrequested source sockets
+
+When a requested card is held in an active socket that has no explicit JSON card assignment, Apply all now includes that specific source removal in its confirmed plan, then immediately equips the freed card at the requested destination. It never clears an expressly requested final assignment or resets/purchases sockets. Duplicate final target IDs remain blocked. The removal uses an experimental ConnectNode with empty card_id (not ResetNode). The app verifies that the source card is gone, the source socket remains unlocked, other boards and all balances are unchanged, and only then attempts the destination placement. If rejected or uncertain it stops, with no retry or fallback, and identifies any possibly emptied source. Empty-card RPC acceptance is not yet live verified. The earlier transfer logic for cycles remains unchanged.

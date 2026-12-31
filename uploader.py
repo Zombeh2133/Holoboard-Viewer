@@ -158,7 +158,7 @@ class App:
             text='All sockets S-001–S-004 are supported for explicit JSON card assignments. '
                  'Apply all active connectors automatically orders replacements, one verified RPC at a time. '
                  'Locked sockets: use Purchase selected socket (test) first. If verified, apply the card separately. '
-                 'If cards form a cycle, Apply all can use a reviewed temporary unused owned card. Only requested sockets may change.').pack(anchor='w')
+                 'Apply all can clear an unrequested source socket to transfer its card, or use a temporary unused card for cycles. All removals are confirmed.').pack(anchor='w')
     def selected_connector(self):
         sel=self.connector_table.selection()
         if not sel:return None
@@ -172,13 +172,14 @@ class App:
             return
         self.connector_rows=connector_plan(self.compare_profile,self.snapshot,self.meta,self.region.get())
         self.transfer_plan=connector_transfer_plan(self.compare_profile,self.snapshot,self.meta,self.region.get())
+        blocked={(c.character,c.socket):reason for c,reason in self.transfer_plan.blocked}
         for i,c in enumerate(self.connector_rows):
             self.connector_table.insert('', 'end',iid=str(i),values=(
                 self.meta.name(c.character),c.socket,
                 'Locked' if c.locked else ('Occupied' if c.before else 'Active / empty'),
                 self.meta.card_name(c.before) if c.before else 'Empty',
                 self.meta.card_name(c.after),
-                c.issue or ('Ready — purchase test only' if c.locked else ('Ready — replace current card' if c.before else 'Ready — equip card'))))
+                c.issue or ('Ready — purchase test only' if c.locked else (blocked.get((c.character,c.socket)) or ('Ready — replace current card' if c.before else 'Ready — equip card')))))
         self.connector_status.set(f'{len(self.connector_rows)} requested · {self.transfer_plan.total} planned · {len(self.transfer_plan.blocked)} blocked')
         first=next((i for i,c in enumerate(self.connector_rows) if c.ready),None)
         if first is not None:
@@ -250,21 +251,24 @@ class App:
             messagebox.showinfo('No eligible transfers','No complete transfer sequence can be planned. See Activity log for blocked assignments.')
             return
         temporary=[step.change for step in approved.steps if step.temporary]
+        detachments=[step.change for step in approved.steps if step.detach]
         # Record the exact entire plan before confirmation, including the spare
         # card and its final replacement; only reviewed sockets may change.
         for step in approved.steps:
             c=step.change
-            self.note(f"Transfer plan ({'temporary' if step.temporary else 'final'}): {meta.name(c.character)} / {c.socket}: {c.before or 'empty'} → {c.after}")
+            self.note(f"Transfer plan ({step.kind}): {meta.name(c.character)} / {c.socket}: {c.before or 'empty'} → {c.after or 'empty'}")
         self.tabs.select(self.log_tab)
         preview=[f"{meta.name(c.character)} / {c.socket}: {meta.card_name(c.before) if c.before else 'Empty'} → {meta.card_name(c.after)} ({c.after})" for c in temporary]
+        removal_preview=[f"{meta.name(c.character)} / {c.socket}: remove {meta.card_name(c.before)} ({c.before})" for c in detachments]
+        removal_text=('\n\nSource cards to remove (sockets remain unlocked if verified):\n'+'\n'.join(removal_preview)) if detachments else ''
         if not messagebox.askyesno('Confirm all active connector placements',
             f'Account {uid} ({region.upper()})\n'
             f'{approved.total} final assignments, {len(temporary)} temporary placements, '
             f'{len(approved.blocked)} blocked.\n\n'
             'Temporary card placements (then replaced by the intended cards):\n'
-            +('\n'.join(preview) if preview else 'None')+
-            '\n\nOnly requested active sockets change; no resets or purchases. Each step is verified. '
-            'If stopped or rejected, a temporary card may remain. See Activity log and Compare again. '
+            +('\n'.join(preview) if preview else 'None')+removal_text+
+            '\n\nNo resets or purchases. Any source removal is an experimental empty-card ConnectNode and must verify the socket stays unlocked. '
+            'If stopped or rejected, a temporary card may remain or a source may be empty. See Activity log and Compare again. '
             'No automatic retry or rollback. Close the game first. Unofficial access may violate game rules.'):
             return
         self.validated=None;self.cancel_batch.clear();self.batch_running=True
@@ -1028,6 +1032,16 @@ def gui_smoke_test():
         app.batch_running=False
         app.validated=(app.compare_profile,'us','smoke')
         del app.compare_profile['characters'][other]
+        app.render_connectors();app.buttons()
+        assert app.transfer_plan.total==1 and len(app.transfer_plan.steps)==2
+        assert app.transfer_plan.steps[0].detach
+        with patch.object(messagebox,'askyesno',return_value=True) as confirm, patch.object(app,'task') as task:
+            app.apply_connectors_button.invoke()
+            task.assert_called_once()
+            assert 'Source cards to remove' in confirm.call_args.args[1]
+            assert card in confirm.call_args.args[1]
+        app.batch_running=False
+        app.validated=(app.compare_profile,'us','smoke')
         app.snapshot['userCharacterSkillTreeList'].pop()
         app.snapshot['userCharacterSkillTreeList'][0]['connectedSkillTreeNodeGroupIds']=[]
         app.snapshot['userCharacterSkillTreeList'][0]['connectedSkillTreeNodeCardIds']=[]

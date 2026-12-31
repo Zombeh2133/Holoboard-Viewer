@@ -9,6 +9,7 @@ from board_connectors import (
     verify_connector, active_connector_batch_plan, apply_active_connectors,
     PURCHASE_METHOD, socket_purchase_rpc_request, apply_socket_purchase, verify_socket_purchase,
     connector_transfer_plan, apply_connector_transfers, TransferPlan, TransferStep, connector_eligible_card,
+    ConnectorDetach, verify_connector_detach,
 )
 from board_import import CARD_ALIASES, RPC_METHODS, rpc_request
 from board_metadata import Metadata
@@ -459,12 +460,15 @@ class TransferTests(unittest.TestCase):
             sent.append(c)
             if fail_at==len(sent):
                 raise RuntimeError('HTTP 200, gRPC 3')
-            # Model the observed game rejection of an already equipped card.
-            if any(c.after in b['connectedSkillTreeNodeCardIds'] for b in state['userCharacterSkillTreeList']):
-                raise RuntimeError('HTTP 200, gRPC 3')
             b=next(b for b in state['userCharacterSkillTreeList'] if b['characterId']==c.character)
             cards=dict(zip(b['connectedSkillTreeNodeGroupIds'],b['connectedSkillTreeNodeCardIds']))
-            cards[c.socket]=c.after
+            if isinstance(c,ConnectorDetach):
+                self.assertEqual(cards.pop(c.socket),c.before)
+            else:
+                # Model the observed server rejection of already equipped cards.
+                if any(c.after in row['connectedSkillTreeNodeCardIds'] for row in state['userCharacterSkillTreeList']):
+                    raise RuntimeError('HTTP 200, gRPC 3')
+                cards[c.socket]=c.after
             b['connectedSkillTreeNodeGroupIds']=list(cards)
             b['connectedSkillTreeNodeCardIds']=list(cards.values())
             if collateral_at==len(sent):
@@ -526,12 +530,74 @@ class TransferTests(unittest.TestCase):
         self.assertEqual(result.status,'verified',result.reason)
         self.assertEqual(connector_plan(p,state,m,'us'),[])
 
-    def test_outside_requested_socket_is_never_detached(self):
+    def test_unrequested_source_is_detached_then_transferred(self):
         m,p,d,_=self.setup_cycle()
         del p['characters']['chr-00002']
+        # Example: card held on another member's S-004, not requested by JSON.
+        src=d['userCharacterSkillTreeList'][1]
+        src['releasedSkillTreeNodeGroupIds']=['S-001','S-004']
+        src['connectedSkillTreeNodeGroupIds']=['S-004']
         plan=connector_transfer_plan(p,d,m,'us')
-        self.assertEqual(plan.steps,())
-        self.assertIn('outside',plan.blocked[0][1])
+        self.assertEqual(plan.total,1)
+        self.assertEqual(len(plan.steps),2)
+        self.assertTrue(plan.steps[0].detach)
+        self.assertEqual(plan.steps[0].change.socket,'S-004')
+        result,sent,state=self.simulate(m,p,d)
+        self.assertEqual(result.status,'verified',result.reason)
+        self.assertEqual(result.applied,1)
+        self.assertIsInstance(sent[0],ConnectorDetach)
+        self.assertEqual(sent[1].after,B)
+        self.assertEqual(state['userCharacterSkillTreeList'][1]['connectedSkillTreeNodeCardIds'],[])
+        self.assertEqual(state['userCharacterSkillTreeList'][1]['releasedSkillTreeNodeGroupIds'],['S-001','S-004'])
+        self.assertEqual(state['boardPoints'],d['boardPoints'])
+        self.assertEqual(state['materials'],d['materials'])
+
+    def test_source_removal_rpc_is_connectnode_with_empty_card_id(self):
+        class Proto:
+            @staticmethod
+            def string_field(n,v):return (n,v)
+            @staticmethod
+            def message(*fields):return fields
+        self.assertEqual(connector_rpc_request(ConnectorDetach('chr-00002','S-004',B),Proto),
+            (CONNECT_METHOD,((1,'chr-00002'),(2,'S-004'),(3,''))))
+
+    def test_removal_rejection_stops_before_any_transfer_or_retry(self):
+        m,p,d,_=self.setup_cycle()
+        del p['characters']['chr-00002']
+        result,sent,state=self.simulate(m,p,d,fail_at=1)
+        self.assertEqual(result.status,'rejected',result.reason)
+        self.assertEqual(result.applied,0)
+        self.assertEqual(len(sent),1)
+        self.assertEqual(state,d)
+
+    def test_failed_destination_reports_empty_source_without_rollback(self):
+        m,p,d,_=self.setup_cycle()
+        del p['characters']['chr-00002']
+        result,sent,state=self.simulate(m,p,d,fail_at=2)
+        self.assertEqual(result.status,'rejected')
+        self.assertIn('Source socket may remain empty',result.reason)
+        self.assertIn(B,result.reason)
+        self.assertEqual(len(sent),2)
+
+    def test_removal_must_leave_non_root_socket_active_and_no_spend(self):
+        m,p,d,_=self.setup_cycle()
+        del p['characters']['chr-00002']
+        src=d['userCharacterSkillTreeList'][1]
+        src['releasedSkillTreeNodeGroupIds']=['S-001','S-004']
+        src['connectedSkillTreeNodeGroupIds']=['S-004']
+        plan=connector_transfer_plan(p,d,m,'us')
+        change=plan.steps[0].change
+        good=copy.deepcopy(d)
+        src=good['userCharacterSkillTreeList'][1]
+        src['connectedSkillTreeNodeGroupIds']=[]
+        src['connectedSkillTreeNodeCardIds']=[]
+        self.assertTrue(verify_connector_detach(change,m,d,good)[0])
+        bad=copy.deepcopy(good)
+        bad['userCharacterSkillTreeList'][1]['releasedSkillTreeNodeGroupIds']=['S-001']
+        self.assertFalse(verify_connector_detach(change,m,d,bad)[0])
+        bad=copy.deepcopy(good)
+        bad['boardPoints']['skill_tree_point-'+CID]-=1
+        self.assertFalse(verify_connector_detach(change,m,d,bad)[0])
 
     def test_duplicate_final_target_never_overwrites_other_requested_socket(self):
         m,p,d,_=self.setup_cycle()

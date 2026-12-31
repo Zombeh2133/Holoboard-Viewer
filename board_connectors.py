@@ -93,8 +93,23 @@ def connector_plan(profile, data, meta, region):
     return changes
 
 
+@dataclass(frozen=True)
+class ConnectorDetach:
+    character: str
+    socket: str
+    before: str
+
+
 def connector_rpc_request(change, proto):
     """The exact three scalar fields from SkillTreeConnectNodeRequest."""
+    if isinstance(change, ConnectorDetach):
+        # Controlled removal test: omit/encode an empty card_id. Do not call
+        # ResetNode, which can lock the socket and remove its board path.
+        if not (CHAR.fullmatch(change.character) and change.socket in CONNECTOR_SOCKETS
+                and CARD.fullmatch(change.before)):
+            raise ValueError('Invalid connector removal request')
+        return CONNECT_METHOD, proto.message(proto.string_field(1,change.character),
+            proto.string_field(2,change.socket),proto.string_field(3,''))
     if (not isinstance(change, ConnectorChange) or not change.ready
             or not CHAR.fullmatch(change.character)
             or change.socket not in CONNECTOR_SOCKETS
@@ -183,6 +198,74 @@ def verify_connector(change, meta, before, after):
         return False, 'Unexpected node unlocks or resets on selected board'
     ok, reason = _verify_balances(change, meta, before, after)
     return (True, 'Requested card is equipped in the selected socket.') if ok else (False, reason)
+
+
+def connector_detach_eligible(change, data, meta, region):
+    """Only an explicitly occupied, recognized, active socket may be cleared."""
+    if (region not in ('us','as') or change.locked or change.after
+            or not CHAR.fullmatch(change.character) or change.socket not in CONNECTOR_SOCKETS
+            or not CARD.fullmatch(change.before) or not connector_eligible_card(meta,change.before)
+            or data.get('masterVersion') != meta.data.get('masterVersion')
+            or not data.get('masterVersion')
+            or not all(isinstance(data.get(k),dict) for k in ('materials','boardPoints'))):
+        return False
+    _,owned,boards=live_state(data)
+    if change.character not in boards or change.before not in owned:
+        return False
+    released,cards=boards[change.character]
+    pos=meta.positions(change.character)
+    return (cards.get(change.socket)==change.before and change.socket in pos
+            and bool(meta.node(change.character,change.socket))
+            and (set(released)|set(cards)|{'S-001'}) <= set(pos))
+
+
+def verify_connector_detach(change, meta, before, after):
+    """Verify the card is removed and the socket stays unlocked, without spending."""
+    issue,old,new=_verify_boards(change,before,after)
+    if issue:
+        return False,issue
+    old_released,old_cards=old[change.character]
+    released,cards=new[change.character]
+    if old_cards.get(change.socket)!=change.before or change.after or change.locked:
+        return False,'Expected the approved occupied source socket'
+    expected=dict(old_cards)
+    del expected[change.socket]
+    if cards!=expected:
+        return False,'Requested card was not removed or an unrelated card changed'
+    if released not in (old_released,old_released|{change.socket}):
+        return False,'Node unlocks changed during card removal'
+    if change.socket!='S-001' and change.socket not in released:
+        return False,'Source socket no longer explicitly active after removal'
+    ok,reason=_verify_balances(change,meta,before,after)
+    return (True,'Card removed; source socket still active and balances unchanged.') if ok else (False,reason)
+
+
+def apply_connector_detach(snapshot,meta,region,expected_uid,change,read,modify):
+    """One confirmed, experimental empty-card ConnectNode, with readback."""
+    fresh=read()
+    if live_state(fresh)[0]!=expected_uid or not snapshot_equal(snapshot,fresh):
+        raise ValueError('Account or board/balances changed since Compare')
+    if not connector_detach_eligible(change,fresh,meta,region):
+        raise ValueError('Confirmed connector removal is no longer eligible')
+    try:
+        modify(ConnectorDetach(change.character,change.socket,change.before))
+    except Exception as exc:
+        details=_safe_rpc_error(exc)
+        try:
+            updated=read()
+            unchanged=snapshot_equal(fresh,updated)
+        except Exception:
+            updated,unchanged=None,False
+        if 'gRPC 3' in details and unchanged:
+            return ConnectorResult('rejected',f'Empty-card ConnectNode rejected ({details}); live board and balances unchanged. No automatic retry.',updated)
+        return ConnectorResult('uncertain',f'Connector removal returned {details}; inspect game and compare again. No automatic retry.',updated)
+    try:
+        updated=read()
+        ok,reason=verify_connector_detach(change,meta,fresh,updated)
+    except Exception:
+        return ConnectorResult('uncertain','Connector removal sent, but verification failed. Inspect the game and compare again.')
+    return ConnectorResult('verified' if ok else 'uncertain',
+        ('Connector removal verified: ' if ok else 'Connector removal not verified: ')+reason,updated)
 
 
 def verify_socket_purchase(change, meta, before, after):
@@ -325,6 +408,11 @@ def apply_active_connectors(profile, snapshot, meta, region, expected_uid, appro
 class TransferStep:
     change: ConnectorChange
     temporary: bool = False
+    detach: bool = False
+
+    @property
+    def kind(self):
+        return "remove" if self.detach else ("temporary" if self.temporary else "final")
 
 
 @dataclass(frozen=True)
@@ -334,13 +422,14 @@ class TransferPlan:
 
     @property
     def total(self):
-        return sum(not step.temporary for step in self.steps)
+        return sum(step.kind=="final" for step in self.steps)
 
 
 def connector_transfer_plan(profile, data, meta, region):
     """Plan only free-card assignments; break approved cycles with an unused owned card.
 
-    Never detach cards or alter a socket not explicitly requested in the JSON.
+    An unrequested source socket may be cleared only to free a unique requested card.
+    Never clear a socket with an explicit JSON target.
     Assumes exclusive card use, consistent with observed occupied-card rejections.
     A complete cycle must be plannable before any temporary step is authorized.
     """
@@ -367,13 +456,22 @@ def connector_transfer_plan(profile, data, meta, region):
     def holders(card):
         return {k for k,v in equipped.items() if v == card}
 
-    # Prune dependency chains ending in unchanged, locked, or unspecified sockets.
+    def external_detach(key):
+        if key in requested:
+            return None
+        card=equipped.get(key,'')
+        change=ConnectorChange(key[0],key[1],card,'',False)
+        return change if connector_detach_eligible(change,data,meta,region) else None
+
+    # Protect explicitly requested sources that cannot be changed, or any
+    # source that fails connector-removal preflight.
     while True:
-        bad = [(k,c) for k,c in pending.items() if holders(c.after) - set(pending)]
+        bad = [(k,c) for k,c in pending.items()
+               if any(not external_detach(holder) for holder in holders(c.after)-set(pending))]
         if not bad:
             break
         for k,c in bad:
-            blocked.append((c, 'Requested card is equipped in a socket outside the eligible transfer plan'))
+            blocked.append((c, 'Requested card is equipped in a protected or ineligible source socket'))
             del pending[k]
 
     spare_cards = sorted(c for c in owned - set(equipped.values()) - set(requested.values())
@@ -384,9 +482,22 @@ def connector_transfer_plan(profile, data, meta, region):
     safe_count = 0
     safe_pending = dict(pending)
     while pending:
+        # Prefer already-free cards before attempting an experimental removal.
         ready = next((k for k,c in pending.items() if not holders(c.after)), None)
+        if ready is None:
+            ready = next((k for k,c in pending.items()
+                          if holders(c.after) and not (holders(c.after)&set(pending))
+                          and all(external_detach(h) for h in holders(c.after))),None)
         if ready is not None:
             c = pending.pop(ready)
+            # Each removal is immediately followed by its destination
+            # assignment; no bulk clearing of unrelated cards.
+            for holder in sorted(holders(c.after)):
+                detach=external_detach(holder)
+                if detach is None:
+                    raise ValueError('Unexpected protected source in transfer plan')
+                steps.append(TransferStep(detach,detach=True))
+                del equipped[holder]
             steps.append(TransferStep(replace(c,before=equipped.get(ready,''))))
             equipped[ready] = c.after
             temporary.discard(ready)
@@ -424,16 +535,21 @@ def apply_connector_transfers(profile, snapshot, meta, region, expected_uid, app
     current = snapshot
     done = 0
     temporary = {}
+    removed = {}
     final_targets = {(step.change.character,step.change.socket):step.change.after
-                     for step in approved.steps if not step.temporary}
+                     for step in approved.steps if step.kind=="final"}
 
     def stopped(status, reason, data):
         if temporary:
             warning = '; '.join(f'{meta.name(cid)} / {socket}: temporary {card}, intended {final_targets[cid,socket]}'
                                 for (cid,socket),card in temporary.items())
             reason += ' Temporary card may remain equipped: '+warning+'. Inspect and compare before continuing.'
-            if status == 'cancelled':
-                status = 'partial'
+        if removed:
+            warning = '; '.join(f'{meta.name(cid)} / {socket}: {card}'
+                                for (cid,socket),card in removed.items())
+            reason += ' Source socket may remain empty before transfer: '+warning+'. Inspect and compare before continuing.'
+        if (temporary or removed) and status=='cancelled':
+            status='partial'
         return ConnectorBatchResult(status,reason,data,done,approved.total)
 
     for i,step in enumerate(approved.steps,1):
@@ -442,32 +558,38 @@ def apply_connector_transfers(profile, snapshot, meta, region, expected_uid, app
         c = step.change
         key = (c.character,c.socket)
         label = f'{meta.name(c.character)} / {c.socket}'
-        # Each step is revalidated against the last verified snapshot.
-        # The narrow temporary profile authorizes only this exact planned card.
-        if any(c.after in cards.values() for _,cards in live_state(current)[2].values()):
-            return stopped('uncertain',f'{label}: requested card is no longer free. Compare again.',None)
-        one = {'characters':{c.character:{'selectedNodeIds':[], 'connectCards':{c.socket:c.after}}}}
-        progress(f'{i}/{len(approved.steps)} — {"Temporary" if step.temporary else "Final"}: '
-                 f'{label}: {c.before or "empty"} → {c.after}')
-        if step.temporary:
-            # Include an attempted temporary step in recovery notes even if the
-            # transport returns an uncertain outcome.
-            temporary[key] = c.after
-        try:
-            result = apply_connector_once(one,current,meta,region,expected_uid,c,read,modify)
-        except Exception as exc:
-            return stopped('uncertain',f'{label}: transfer validation failed ({_safe_rpc_error(exc)}). Compare again.',None)
+        progress(f'{i}/{len(approved.steps)} — {step.kind.title()}: '
+                 f'{label}: {c.before or "empty"} → {c.after or "empty"}')
+        if step.detach:
+            removed[key]=c.before
+            try:
+                result=apply_connector_detach(current,meta,region,expected_uid,c,read,modify)
+            except Exception as exc:
+                return stopped('uncertain',f'{label}: removal validation failed ({_safe_rpc_error(exc)}). Compare again.',None)
+        else:
+            # The narrow temporary profile authorizes only this exact planned card.
+            if any(c.after in cards.values() for _,cards in live_state(current)[2].values()):
+                return stopped('uncertain',f'{label}: requested card is no longer free. Compare again.',None)
+            one = {'characters':{c.character:{'selectedNodeIds':[], 'connectCards':{c.socket:c.after}}}}
+            if step.temporary:
+                temporary[key] = c.after
+            try:
+                result = apply_connector_once(one,current,meta,region,expected_uid,c,read,modify)
+            except Exception as exc:
+                return stopped('uncertain',f'{label}: transfer validation failed ({_safe_rpc_error(exc)}). Compare again.',None)
         progress(f'{label}: {result.reason}')
         if result.status != 'verified':
-            if step.temporary and result.status == 'rejected':
-                temporary.pop(key,None)
+            if result.status=='rejected':
+                if step.temporary:temporary.pop(key,None)
+                if step.detach:removed.pop(key,None)
             return stopped(result.status,result.reason,result.data)
         current = result.data
-        if not step.temporary:
+        if step.kind=='final':
             temporary.pop(key,None)
+            removed={k:v for k,v in removed.items() if v!=c.after}
             done += 1
-    if temporary:
-        return stopped('uncertain','Transfer plan ended with a temporary card.',current)
+    if temporary or removed:
+        return stopped('uncertain','Transfer plan ended before all intended cards were equipped.',current)
     return ConnectorBatchResult('verified',
         f'All {done} planned assignments verified; {len(approved.blocked)} blocked assignments remain. No temporary cards remain.',
         current,done,approved.total)
