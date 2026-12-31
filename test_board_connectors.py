@@ -1,4 +1,4 @@
-"""Offline tests for the single, explicitly confirmed connector experiment."""
+"""Offline tests for verified connector placements, replacements and socket purchases."""
 import copy
 import unittest
 from unittest.mock import Mock
@@ -188,13 +188,27 @@ class ConnectTests(unittest.TestCase):
         d['userCardList'].append({'cardId': card})
         self.assertEqual(self.select(m,p,d).after, card)
 
-    def test_card_already_placed_is_not_relocated(self):
-        m,p,d = case()
+    def test_active_card_used_on_another_board_can_be_requested_without_relocation(self):
+        m,p,d=case(occupied=True)
         d['userCharacterSkillTreeList'].append({
             'characterId': 'chr-00002','releasedSkillTreeNodeGroupIds': [],
             'connectedSkillTreeNodeGroupIds':['S-001'],'connectedSkillTreeNodeCardIds':[B],
         })
-        self.assertIn('already connected', connector_plan(p,d,m,'us')[0].issue)
+        change=self.select(m,p,d)
+        updated=assign(d)
+        self.assertTrue(verify_connector(change,m,d,updated)[0])
+        # The server may not silently relocate the card from the other board.
+        updated['userCharacterSkillTreeList'][1]['connectedSkillTreeNodeGroupIds']=[]
+        updated['userCharacterSkillTreeList'][1]['connectedSkillTreeNodeCardIds']=[]
+        self.assertFalse(verify_connector(change,m,d,updated)[0])
+
+    def test_locked_purchase_keeps_original_relocation_guard(self):
+        m,p,d=case(locked=True)
+        d['userCharacterSkillTreeList'].append({
+            'characterId': 'chr-00002','releasedSkillTreeNodeGroupIds': [],
+            'connectedSkillTreeNodeGroupIds':['S-001'],'connectedSkillTreeNodeCardIds':[B],
+        })
+        self.assertIn('already connected',connector_plan(p,d,m,'us')[0].issue)
 
     def test_locked_preflight_level_points_and_path(self):
         m,p,d=case(locked=True)
@@ -295,7 +309,7 @@ class ActiveBatchTests(unittest.TestCase):
         p['characters'][CID]['connectCards']['S-001']=A
         return m,p,d
 
-    def run_batch(self,m,p,d,*,cancelled=lambda:False,fail_at=None):
+    def run_batch(self,m,p,d,*,cancelled=lambda:False,fail_at=None, collateral_at=None):
         approved=active_connector_batch_plan(connector_plan(p,d,m,'us'))
         state=copy.deepcopy(d)
         sent=[]
@@ -305,11 +319,13 @@ class ActiveBatchTests(unittest.TestCase):
             sent.append(change)
             if fail_at==len(sent):
                 raise RuntimeError('HTTP 200, gRPC 3')
-            board=state['userCharacterSkillTreeList'][0]
+            board=next(b for b in state['userCharacterSkillTreeList'] if b['characterId']==change.character)
             cards=dict(zip(board['connectedSkillTreeNodeGroupIds'],board['connectedSkillTreeNodeCardIds']))
             cards[change.socket]=change.after
             board['connectedSkillTreeNodeGroupIds']=list(cards)
             board['connectedSkillTreeNodeCardIds']=list(cards.values())
+            if collateral_at==len(sent):
+                board['releasedSkillTreeNodeGroupIds'].append('R-001')
         result=apply_active_connectors(p,d,m,'us','test',approved,read,modify,
                                        lambda:cancelled() or False)
         return result,sent,state
@@ -326,7 +342,7 @@ class ActiveBatchTests(unittest.TestCase):
         self.assertEqual([c.socket for c in sent],['S-001','S-002','S-003','S-004'])
         self.assertEqual(connector_plan(p,state,m,'us'),[])
 
-    def test_bulk_excludes_locked_and_duplicate_targets(self):
+    def test_bulk_excludes_locked_but_allows_duplicate_targets(self):
         m,p,d=self.case(locked=True)
         changes=connector_plan(p,d,m,'us')
         self.assertEqual([c.socket for c in active_connector_batch_plan(changes)],['S-001'])
@@ -336,7 +352,11 @@ class ActiveBatchTests(unittest.TestCase):
         self.assertTrue(connector_plan(p,state,m,'us')[0].locked)
         m,p,d=self.case()
         p['characters'][CID]['connectCards']['S-001']=B
-        self.assertEqual(active_connector_batch_plan(connector_plan(p,d,m,'us')),())
+        result,sent,state=self.run_batch(m,p,d)
+        self.assertEqual(result.status,'verified',result.reason)
+        self.assertEqual(result.applied,2)
+        self.assertEqual([c.after for c in sent],[B,B])
+        self.assertEqual(connector_plan(p,state,m,'us'),[])
 
     def test_reject_locked_batch_before_write(self):
         m,p,d=self.case(locked=True)
@@ -345,12 +365,51 @@ class ActiveBatchTests(unittest.TestCase):
             apply_active_connectors(p,d,m,'us','test',connector_plan(p,d,m,'us'),lambda:d,modify)
         modify.assert_not_called()
 
-    def test_batch_stops_on_rejection_no_retry(self):
+    def test_replacement_batch_with_multiple_members_and_reused_cards(self):
+        m,p,d=case(occupied=True)
+        other='chr-00002'
+        p['characters'][other]={'selectedNodeIds':[], 'connectCards':{'S-001':B}}
+        d['userCharacterSkillTreeList'].append({
+            'characterId':other, 'releasedSkillTreeNodeGroupIds':[],
+            'connectedSkillTreeNodeGroupIds':['S-001'], 'connectedSkillTreeNodeCardIds':[A],
+        })
+        result,sent,state=self.run_batch(m,p,d)
+        self.assertEqual(result.status,'verified',result.reason)
+        self.assertEqual(result.applied,2)
+        self.assertTrue(all(c.before==A and c.after==B for c in sent))
+        self.assertEqual(connector_plan(p,state,m,'us'),[])
+        self.assertEqual(state['boardPoints'],d['boardPoints'])
+        self.assertEqual(state['materials'],d['materials'])
+
+    def test_batch_prefers_freeing_card_before_reusing_it(self):
         m,p,d=self.case()
-        result,sent,_=self.run_batch(m,p,d,fail_at=2)
-        self.assertEqual(result.status,'rejected')
+        third=next(c for c in m.data['cards'] if c not in (A,B))
+        p['characters'][CID]['connectCards']={'S-001':B,SOCKET:third}
+        d['userCardList'].append({'cardId':third})
+        board=d['userCharacterSkillTreeList'][0]
+        board['connectedSkillTreeNodeGroupIds']=['S-001',SOCKET]
+        board['connectedSkillTreeNodeCardIds']=[A,B]
+        result,sent,state=self.run_batch(m,p,d)
+        self.assertEqual(result.status,'verified',result.reason)
+        self.assertEqual([c.socket for c in sent],[SOCKET,'S-001'])
+        self.assertEqual(connector_plan(p,state,m,'us'),[])
+
+    def test_batch_skips_definite_rejection_and_continues_without_retry(self):
+        m,p,d=self.case()
+        result,sent,state=self.run_batch(m,p,d,fail_at=1)
+        self.assertEqual(result.status,'partial')
         self.assertEqual(result.applied,1)
         self.assertEqual(len(sent),2)
+        self.assertNotEqual(sent[0].socket,sent[1].socket)
+        self.assertEqual(connector_plan(p,state,m,'us')[0].socket,sent[0].socket)
+        self.assertIn('1 placement(s) rejected',result.reason)
+
+    def test_batch_stops_on_unexpected_collateral(self):
+        m,p,d=self.case()
+        result,sent,_=self.run_batch(m,p,d,collateral_at=1)
+        self.assertEqual(result.status,'uncertain')
+        self.assertEqual(result.applied,0)
+        self.assertEqual(len(sent),1)
 
     def test_cancel_between_writes(self):
         m,p,d=self.case()

@@ -154,9 +154,9 @@ class App:
         self.connector_table.bind('<<TreeviewSelect>>',lambda _:self.buttons())
         ttk.Label(parent,padding=(12,0,12,8),wraplength=1050,
             text='All sockets S-001–S-004 are supported for explicit JSON card assignments. '
-                 'Apply all active connectors sends only eligible active placements, one verified RPC at a time. '
+                 'Apply all active connectors fills or replaces eligible active sockets, one verified RPC at a time. '
                  'Locked sockets: use Purchase selected socket (test) first. If verified, apply the card separately. '
-                 'Card relocation/removal remains manual; the game may reject a placement.').pack(anchor='w')
+                 'Only requested sockets may change. The game may reject card reuse; unrelated card moves stop the batch.').pack(anchor='w')
     def selected_connector(self):
         sel=self.connector_table.selection()
         if not sel:return None
@@ -175,10 +175,10 @@ class App:
                 'Locked' if c.locked else ('Occupied' if c.before else 'Active / empty'),
                 self.meta.card_name(c.before) if c.before else 'Empty',
                 self.meta.card_name(c.after),
-                c.issue or ('Ready — purchase test only' if c.locked else 'Ready — server checks apply')))
+                c.issue or ('Ready — purchase test only' if c.locked else ('Ready — replace current card' if c.before else 'Ready — equip card'))))
         ready=sum(c.ready for c in self.connector_rows)
-        bulk=len(active_connector_batch_plan(self.connector_rows))
-        self.connector_status.set(f'{len(self.connector_rows)} requested · {ready} eligible · {bulk} active for bulk')
+        batch=active_connector_batch_plan(self.connector_rows)
+        self.connector_status.set(f'{len(self.connector_rows)} requested · {ready} eligible · {len(batch)} active ({sum(bool(c.before) for c in batch)} replacements)')
         first=next((i for i,c in enumerate(self.connector_rows) if c.ready),None)
         if first is not None:
             self.connector_table.selection_set(str(first));self.connector_table.focus(str(first))
@@ -244,19 +244,21 @@ class App:
         profile,region,uid=self.validated
         snapshot,meta=self.snapshot,self.meta
         skipped=len(self.connector_rows)-len(approved)
-        preview=[f'{meta.name(c.character)} / {c.socket}: {meta.card_name(c.after)}' for c in approved[:12]]
+        replacements=sum(bool(c.before) for c in approved)
+        preview=[f"{meta.name(c.character)} / {c.socket}: {meta.card_name(c.before) if c.before else 'Empty'} → {meta.card_name(c.after)}" for c in approved[:12]]
         if len(approved)>12:preview.append(f'… and {len(approved)-12} additional eligible active placements')
         if not messagebox.askyesno('Confirm all active connector placements',
             f'Account {uid} ({region.upper()})\n'
-            f'Apply {len(approved)} eligible active connector assignments from this JSON?\n\n'
+            f'Apply {len(approved)} eligible active connector assignments ({replacements} replacements) from this JSON?\n\n'
             +'\n'.join(preview)+
-            f'\n\n{skipped} other placements remain unapproved (locked, blocked or duplicate card targets). '
+            f'\n\n{skipped} other placements remain unapproved (locked or blocked). '
             'No locked sockets will be purchased by this batch. Root S-001 is treated as active; only card assignments change. '
-            'Each ConnectNode RPC is verified before continuing. Stop batch can cancel between writes. '
+            'Existing cards in approved sockets will be replaced. Repeated target cards are allowed for server validation. '
+            'Each ConnectNode RPC is verified. A definite rejection with unchanged state is skipped; uncertain or unrelated changes stop the batch. Stop batch can cancel between writes. '
             'No automatic retries or rollback. Close the game first. Unofficial access may violate game rules.'):
             return
         for c in approved:
-            self.note(f'Approved connector: {meta.name(c.character)} / {c.socket} → {c.after}')
+            self.note(f"Approved connector: {meta.name(c.character)} / {c.socket}: {c.before or 'empty'} → {c.after}")
         self.validated=None;self.cancel_batch.clear();self.batch_running=True
         self.status.set('Rechecking account before active connector placements…')
         def job():
@@ -881,10 +883,14 @@ class App:
                     _,p,r,result=v
                     summary=f'{result.applied}/{result.total} active connector placements verified. '+result.reason
                     self.note(summary)
-                    if result.status in ('verified','cancelled'):
+                    if result.status in ('verified','cancelled','partial'):
                         self.show(p,r,result.data)
                         self.tabs.select(self.connector_tab)
-                        messagebox.showinfo('Connector batch result',summary)
+                        if result.status=='partial':
+                            self.validated=None
+                            messagebox.showwarning('Connector batch incomplete',summary)
+                        else:
+                            messagebox.showinfo('Connector batch result',summary)
                     else:
                         self.invalidate()
                         self.status.set(summary)
@@ -977,6 +983,32 @@ def gui_smoke_test():
         assert app.apply_connector_button.instate(('!disabled',)), 'Eligible connector must enable the button'
         assert app.apply_connectors_button.instate(('!disabled',)), 'Eligible active connector must enable bulk button'
         assert app.purchase_socket_button.instate(('disabled',)), 'An active socket cannot be purchased'
+        oldcard='card-00012-4-cmmn-0000-00';other='chr-00002'
+        app.snapshot['userCardList'].append({'cardId':oldcard})
+        app.snapshot['userCharacterSkillTreeList'][0]['connectedSkillTreeNodeGroupIds']=['S-004']
+        app.snapshot['userCharacterSkillTreeList'][0]['connectedSkillTreeNodeCardIds']=[oldcard]
+        app.compare_profile['characters'][other]={'selectedNodeIds':[], 'connectCards':{'S-001':card}}
+        app.snapshot['userCharacterSkillTreeList'].append({'characterId':other,
+            'releasedSkillTreeNodeGroupIds':[],
+            'connectedSkillTreeNodeGroupIds':[], 'connectedSkillTreeNodeCardIds':[]})
+        app.render_connectors();app.buttons()
+        assert app.selected_connector().before==oldcard
+        assert len(active_connector_batch_plan(app.connector_rows))==2
+        assert app.apply_connectors_button.instate(('!disabled',)), 'Occupied and repeated-target sockets enable batch'
+        # Invoke the actual bulk button while intercepting confirmation and the
+        # background task. No live account or RPC access during the smoke test.
+        from unittest.mock import patch
+        with patch.object(messagebox,'askyesno',return_value=True) as confirm, patch.object(app,'task') as task:
+            app.apply_connectors_button.invoke()
+            task.assert_called_once()
+            assert '2 eligible active connector assignments (1 replacements)' in confirm.call_args.args[1]
+            assert app.batch_running and app.validated is None
+        app.batch_running=False
+        app.validated=(app.compare_profile,'us','smoke')
+        del app.compare_profile['characters'][other]
+        app.snapshot['userCharacterSkillTreeList'].pop()
+        app.snapshot['userCharacterSkillTreeList'][0]['connectedSkillTreeNodeGroupIds']=[]
+        app.snapshot['userCharacterSkillTreeList'][0]['connectedSkillTreeNodeCardIds']=[]
         # Check real widget states for an eligible locked socket with a complete path.
         from board_paths import _graph,_route
         pos=app.meta.positions(cid)

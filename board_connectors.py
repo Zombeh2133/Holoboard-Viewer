@@ -1,6 +1,5 @@
 """Verified card placements and explicitly confirmed single socket purchase tests."""
 from dataclasses import dataclass, replace
-from collections import Counter
 
 from board_import import CARD, CARD_ALIASES, CHAR, RPC_METHODS, live_state
 from board_checks import reachable, unlock_requirements
@@ -65,9 +64,11 @@ def connector_plan(profile, data, meta, region):
                 active = set(released) | set(cards) | {'S-001'}
                 if socket not in pos or not meta.node(cid, socket) or not active <= set(pos):
                     issue = 'Socket or live board coordinates unavailable'
-                # Do not risk relocating a card from a different socket: the
-                # game's duplicate-use/automatic relocation rules are unknown.
-                else:
+                # Active connectors may use the same card ID on other boards,
+                # or replace the card currently occupying this socket. Let the
+                # server validate the assignment and verify that no other
+                # socket was changed. Preserve the old locked-purchase guard.
+                elif locked:
                     for other_cid, (_, other_cards) in sorted(boards.items()):
                         for other_socket, card in sorted(other_cards.items()):
                             if card == target and (other_cid, other_socket) != (cid, socket):
@@ -248,38 +249,64 @@ class ConnectorBatchResult:
 
 
 def active_connector_batch_plan(changes):
-    """Select eligible active sockets only; do not guess which duplicate target wins."""
-    eligible = [c for c in changes if c.ready and not c.locked]
-    counts = Counter(c.after for c in eligible)
-    return tuple(c for c in eligible if counts[c.after] == 1)
+    """Select all explicit, eligible active sockets, including replacements.
+
+    Prefer replacing a card in its old socket before another approved socket
+    requests that card, where possible. Duplicate target card IDs themselves
+    are not a reason to skip an assignment. No extra detach/reset operations
+    are ever generated, including for cycles.
+    """
+    remaining = [c for c in changes if c.ready and not c.locked]
+    ordered = []
+    while remaining:
+        index = next((i for i, c in enumerate(remaining)
+                      if not any(other.before == c.after for j, other in enumerate(remaining) if j != i)), 0)
+        ordered.append(remaining.pop(index))
+    return tuple(ordered)
 
 
 def apply_active_connectors(profile, snapshot, meta, region, expected_uid, approved,
                             read, modify, cancelled=lambda: False, progress=lambda _: None):
-    """Apply only the reviewed, eligible active socket assignments, one verified RPC at a time."""
+    """Run each reviewed active assignment as a separate verified ConnectNode."""
     approved = tuple(approved)
     total = len(approved)
     current = snapshot
     allowed = set(active_connector_batch_plan(connector_plan(profile, snapshot, meta, region)))
-    if (not approved or len(set(approved)) != total or any(c not in allowed for c in approved)):
+    sockets = {(c.character, c.socket) for c in approved}
+    if (not approved or len(sockets) != total or any(c not in allowed for c in approved)):
         raise ValueError('Invalid active connector batch; compare again')
-    done = 0
-    for change in approved:
+    done = rejected = 0
+    for change in active_connector_batch_plan(approved):
         if cancelled():
-            return ConnectorBatchResult('cancelled', 'Stopped between verified connector writes.',
-                                        current, done, total)
-        progress(f'{done}/{total} verified — ConnectNode: {meta.name(change.character)} / {change.socket} → {change.after}')
+            return ConnectorBatchResult('cancelled',
+                f'Stopped between writes; {rejected} rejected, {total-done-rejected} not attempted.',
+                current, done, total)
+        label = f'{meta.name(change.character)} / {change.socket}'
+        current_card = change.before or 'empty'
+        progress(f'{done+rejected+1}/{total} — ConnectNode: {label}: {current_card} → {change.after}')
         try:
             result = apply_connector_once(profile, current, meta, region, expected_uid,
                                           change, read, modify)
         except Exception as exc:
             return ConnectorBatchResult('uncertain',
-                'Connector batch could not revalidate the next placement (' + _safe_rpc_error(exc) +
+                f'Connector batch could not revalidate {label} (' + _safe_rpc_error(exc) +
                 '). Compare with game again. No automatic retry.', None, done, total)
-        progress(result.reason)
-        if result.status != 'verified':
+        progress(f'{label}: {result.reason}')
+        if result.status == 'verified':
+            current = result.data
+            done += 1
+        elif result.status == 'rejected' and result.data is not None and snapshot_equal(current, result.data):
+            # A definite gRPC 3 with a fresh, unchanged account read is safe to
+            # skip. Never retry it or relax checks to force the assignment.
+            current = result.data
+            rejected += 1
+            progress(f'{label}: skipped; continuing with other approved connectors.')
+        else:
             return ConnectorBatchResult(result.status, result.reason, result.data, done, total)
-        current = result.data
-        done += 1
+    if rejected:
+        return ConnectorBatchResult('partial',
+            f'{rejected} placement(s) rejected with no observed changes; see Activity log. '
+            'Compare with game before another attempt. No automatic retry.',
+            current, done, total)
     return ConnectorBatchResult('verified', 'All approved active connector placements verified.',
                                 current, done, total)
